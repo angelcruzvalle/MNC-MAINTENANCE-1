@@ -1,4 +1,4 @@
-// MaintForge 2026-12-03 — PM assignment identity repair, individual deletion and save queue reliability
+// MaintForge 2026-12-03 — Parts identity, stock receiving and duplicate cleanup; includes the PM fix
 import { useState, useReducer, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import React from "react";
@@ -684,12 +684,171 @@ function pmAssignmentKey(row={}) {
   return JSON.stringify([String(row.equipmentId??""),taskKey]);
 }
 
+function fluidQuantityGallons(quantity,unit="gal") {
+  const value=Number(quantity);
+  const factors={gal:1,qt:0.25,L:1/3.785411784,drum:55,pail:5};
+  return Number.isFinite(value)&&value>=0&&factors[unit]!=null ? value*factors[unit] : NaN;
+}
+function fluidPurchaseCostPerGallon(fluid={}) {
+  const gallons=fluidQuantityGallons(fluid.containerQty,fluid.containerUnit||"gal");
+  const price=Number(fluid.totalPrice||0);
+  return gallons>0&&Number.isFinite(price)&&price>=0 ? price/gallons : 0;
+}
+function priceWorkOrderFluid(line={},fluids=[]) {
+  const fluid=fluids.find(item=>String(item.id)===String(line.lubricantId));
+  if(!fluid)return line;
+  const gallons=fluidQuantityGallons(line.qty,line.unit);
+  const fluidCost=Number.isFinite(gallons)?gallons*fluidPurchaseCostPerGallon(fluid):0;
+  return {...line,gallons,fluidCost,unitCost:Number(line.qty)>0?fluidCost/Number(line.qty):0};
+}
+
+function partTextKey(value) {
+  return String(value??"").trim().replace(/\s+/g," ").toLowerCase();
+}
+function partUnitKey(part={}) { return partTextKey(part.unit||part.unitType||"ea"); }
+function samePartIdentity(a={},b={}) {
+  return partTextKey(a.name)===partTextKey(b.name) && partTextKey(a.partNumber)===partTextKey(b.partNumber) && partUnitKey(a)===partUnitKey(b);
+}
+
+// A new name is a new identity: never carry an old inventory number or receipt into it.
+function changeWorkOrderPartName(line={},name="") {
+  if(partTextKey(line.name)===partTextKey(name)) return {...line,name,partSearch:name};
+  return {...line,name,partSearch:name,partId:undefined,inventoryPartId:undefined,partNumber:"",availableQty:undefined,receivedQty:"",totalPurchaseCost:"",receiptApplied:false};
+}
+
+function resolveInventoryPart(parts=[],line={}) {
+  const name=partTextKey(line.name), number=partTextKey(line.partNumber);
+  const compatible=part=>partUnitKey(part)===partUnitKey(line);
+  if(line.partId!=null && line.partId!=="") {
+    const linked=parts.filter(part=>String(part.id)===String(line.partId));
+    if(linked.length!==1) return {error:`The inventory link for "${line.name}" is missing or ambiguous. Select the part from inventory again.`};
+    if(name!==partTextKey(linked[0].name) || !compatible(linked[0])) return {error:`"${line.name}" no longer matches its selected inventory part. Select the correct part again.`};
+    return {part:linked[0]};
+  }
+  const matches=parts.filter(part=>partTextKey(part.name)===name && compatible(part) && (!number||partTextKey(part.partNumber)===number));
+  if(matches.length>1) return {error:`Several inventory records match "${line.name}". Select the intended record from inventory, or clean up the duplicates first.`};
+  if(matches.length===1) return {part:matches[0]};
+  if(number && parts.some(part=>partTextKey(part.partNumber)===number)) return {error:`Part number "${line.partNumber}" belongs to a different inventory name or unit. Correct or clear the number for "${line.name}".`};
+  return {part:null};
+}
+
+// Plan all part changes before committing anything. Repeated lines share one working inventory.
+function planWorkOrderParts(parts=[],lines=[],options={}) {
+  if(options.historicalImport) return {partsUsed:lines.map(line=>({...line})),actions:[]};
+  let working=[...parts];
+  const actions=[],partsUsed=[];
+  for(const raw of lines) {
+    if(!partTextKey(raw?.name)) continue;
+    if(raw.kind==="lubricant") {partsUsed.push({...raw});continue;}
+    const line={...raw};
+    const found=resolveInventoryPart(working,line);
+    if(found.error) return {error:found.error};
+    const receivedQty=Number(line.receivedQty||0),qty=Number(line.qty||0),cost=Number(line.unitCost||0);
+    if(!Number.isFinite(receivedQty)||receivedQty<0||!Number.isFinite(qty)||qty<0||!Number.isFinite(cost)||cost<0) return {error:`Enter valid quantities and cost for "${line.name}".`};
+    let part=found.part;
+    if(!part) {
+      part={id:genId("PT"),name:String(line.name).trim(),partNumber:String(line.partNumber||"").trim(),qty:receivedQty,unit:line.unit||"ea",unitCost:cost,minQty:1,category:line.category||"",vendor:line.vendor||"",location:line.location||"",modelFit:line.modelFit||"",equipmentId:"",...(options.purchaseMetadata||{})};
+      actions.push({type:"ADD_PART",payload:part});
+      working=[part,...working];
+    } else if(receivedQty>0 && !line.receiptApplied) {
+      part={...part,qty:Number(part.qty||0)+receivedQty,unitCost:cost||Number(part.unitCost||0)};
+      actions.push({type:"RECEIVE_PART_STOCK",payload:{id:part.id,qty:receivedQty,unitCost:part.unitCost}});
+      working=working.map(item=>String(item.id)===String(part.id)?part:item);
+    }
+    partsUsed.push({...line,name:part.name,partId:part.id,partNumber:part.partNumber||"",unit:part.unit||"ea",unitCost:cost||Number(part.unitCost||0),qty,receivedQty,receiptApplied:!!line.receiptApplied||receivedQty>0,availableQty:Number(part.qty||0)});
+  }
+  return {partsUsed,actions};
+}
+
+// Older bulk-created records could share IDs. Give each row a stable ID and
+// resolve historical links by name when there is exactly one possible target.
+function repairPartRecordIds(state={}) {
+  const parts=state.parts||[];
+  const reserved=new Set(parts.map(part=>String(part.id??""))),seen=new Set(),groups=new Map();
+  let changed=false;
+  const repaired=parts.map((part,index)=>{
+    const oldId=String(part.id??"");let id=oldId;
+    if(!id||seen.has(id)) {
+      const base=`${oldId||"PT"}~PR-${index+1}`;id=base;let suffix=1;
+      while(reserved.has(id)||seen.has(id)) id=`${base}-${suffix++}`;
+      reserved.add(id);changed=true;
+    }
+    seen.add(id);const row=id===oldId?part:{...part,id};
+    if(!groups.has(oldId))groups.set(oldId,[]);groups.get(oldId).push(row);
+    return row;
+  });
+  if(!changed)return state;
+  const remapLine=line=>{
+    if(!line||line.kind==="lubricant")return line;
+    const resolve=id=>{
+      if(id==null)return id;
+      const candidates=groups.get(String(id))||[];
+      if(candidates.length===1)return candidates[0].id;
+      const named=candidates.filter(part=>partTextKey(part.name)===partTextKey(line.name)&&partUnitKey(part)===partUnitKey(line));
+      return named.length===1?named[0].id:id;
+    };
+    return {...line,...(line.partId!=null?{partId:resolve(line.partId)}:{}),...(line.inventoryPartId!=null?{inventoryPartId:resolve(line.inventoryPartId)}:{})};
+  };
+  const remap=lines=>Array.isArray(lines)?lines.map(remapLine):lines;
+  return {...state,parts:repaired,workOrders:(state.workOrders||[]).map(wo=>({...wo,partsUsed:remap(wo.partsUsed),parts:remap(wo.parts)})),pmTasks:(state.pmTasks||[]).map(task=>({...task,parts:remap(task.parts)}))};
+}
+
+function getPartCleanupPlan(parts=[]) {
+  const byNumber=new Map();
+  parts.forEach(part=>{const number=partTextKey(part.partNumber);if(number){if(!byNumber.has(number))byNumber.set(number,[]);byNumber.get(number).push(part);}});
+  const conflicts=[],duplicates=[];
+  for(const [number,rows] of byNumber) {
+    const byName=new Map();
+    rows.forEach(part=>{const name=partTextKey(part.name);if(!byName.has(name))byName.set(name,[]);byName.get(name).push(part);});
+    if(byName.size>1) conflicts.push({number,rows});
+    for(const [name,group] of byName) if(name&&group.length>1) {
+      const sameUnits=new Set(group.map(partUnitKey)).size===1;
+      const quantities=group.map(part=>Number(part.qty??0));
+      const sameQty=quantities.every(q=>Number.isFinite(q)&&q===quantities[0]);
+      duplicates.push({key:JSON.stringify([number,name]),number,name,rows:group,sameUnits,defaultQty:sameQty?String(quantities[0]):""});
+    }
+  }
+  return {conflicts,duplicates};
+}
+
+function applyPartCleanup(state={},payload={}) {
+  const original=state.parts||[];
+  if(payload.expectedParts!==JSON.stringify(original))return state;
+  const plan=getPartCleanupPlan(original),choices=payload.choices||{};
+  const removed=new Set(),replacements=new Map(),redirects=new Map();
+  for(const group of plan.duplicates) {
+    const choice=choices[group.key]||{};
+    // Packaging/units may represent different items; leave these rows for explicit review.
+    if(!group.sameUnits)continue;
+    const keep=group.rows.find(row=>String(row.id)===String(choice.keepId));
+    const raw=String(choice.qty??"").trim(),qty=Number(raw);
+    if(!keep||!raw||!Number.isFinite(qty)||qty<0)return state;
+    replacements.set(String(keep.id),{...keep,qty});
+    group.rows.forEach(row=>{if(row!==keep){removed.add(String(row.id));redirects.set(String(row.id),keep.id);}});
+  }
+  const clearNumbers=new Set(plan.conflicts.map(group=>group.number));
+  const parts=original.filter(part=>!removed.has(String(part.id))).map(part=>{
+    const row=replacements.get(String(part.id))||part;
+    if(!clearNumbers.has(partTextKey(row.partNumber)))return row;
+    return {...row,partNumber:"",number:"",partNo:"",sku:""};
+  });
+  if(!removed.size&&!clearNumbers.size)return state;
+  const remap=id=>redirects.has(String(id))?redirects.get(String(id)):id;
+  const remapLines=lines=>Array.isArray(lines)?lines.map(line=>line?.kind==="lubricant"?line:{...line,...(line?.partId!=null?{partId:remap(line.partId)}:{}),...(line?.inventoryPartId!=null?{inventoryPartId:remap(line.inventoryPartId)}:{})}):lines;
+  return {...state,parts,
+    workOrders:(state.workOrders||[]).map(wo=>({...wo,partsUsed:remapLines(wo.partsUsed),parts:remapLines(wo.parts)})),
+    pmTasks:(state.pmTasks||[]).map(task=>({...task,parts:remapLines(task.parts)})),
+    partCleanupHistory:[...(state.partCleanupHistory||[]),{date:new Date().toISOString(),originalParts:original,removedIds:[...removed],clearedNumbers:[...clearNumbers],choices}]
+  };
+}
+
+
 function normalizeLoadedUserState(data={}, ownerUserId="") {
   if(!data || typeof data !== "object" || Array.isArray(data)) return blankUserState(ownerUserId);
   // Never discard real saved data just because the owner id changed or an invite/test account touched it.
   // Keep the records and attach them to the currently signed-in account during save.
   const merged = { ...blankUserState(ownerUserId), ...data, ownerUserId: ownerUserId || data.ownerUserId || "" };
-  return repairPMScheduleIds(migrateLegacyDataToSingleLocation(autoAssignLegacyDataToDefaultLocation(merged)));
+  return repairPartRecordIds(repairPMScheduleIds(migrateLegacyDataToSingleLocation(autoAssignLegacyDataToDefaultLocation(merged))));
 }
 
 
@@ -1245,7 +1404,7 @@ const MAINTFORGE_SINGLE_SITE_ID = "MAIN-LOCATION";
 const MAINTFORGE_SINGLE_SITE_NAME = "Main Location";
 
 function normalizeMaintForgeSingleSite(input={}) {
-  const state = repairPMScheduleIds({ ...INIT, ...(input || {}) });
+  const state = repairPartRecordIds(repairPMScheduleIds({ ...INIT, ...(input || {}) }));
   const existing = (state.locations || [])[0] || {};
   const site = {
     ...existing,
@@ -1563,6 +1722,29 @@ function reducer(state, { type, payload }) {
       };
     }
     case "DELETE_EQ":     return { ...state, equipment: state.equipment.filter(e => e.id!==payload) };
+    case "CLEANUP_PART_DUPLICATES": return applyPartCleanup(state,payload);
+    case "APPLY_PART_ACTIONS":
+    case "SAVE_WO_WITH_PARTS": {
+      if(payload.expectedParts!==JSON.stringify(state.parts||[])) return state;
+      let next=state;
+      for(const action of payload.actions||[]) {
+        if(!["ADD_PART","RECEIVE_PART_STOCK"].includes(action.type)) return state;
+        const updated=reducer(next,action);
+        if(updated===next)return state;
+        next=updated;
+      }
+      if(type==="SAVE_WO_WITH_PARTS") {
+        if(!["ADD_WO","UPDATE_WO"].includes(payload.workOrderAction?.type))return state;
+        return reducer(next,payload.workOrderAction);
+      }
+      return next;
+    }
+    case "RECEIVE_PART_STOCK": {
+      const quantity=Number(payload.qty);
+      const rows=state.parts||[];
+      if(!Number.isFinite(quantity)||quantity<=0||rows.filter(row=>String(row.id)===String(payload.id)).length!==1)return state;
+      return {...state,parts:rows.map(row=>String(row.id)===String(payload.id)?{...row,qty:Number(row.qty||0)+quantity,unitCost:Number(payload.unitCost)||Number(row.unitCost||0)}:row)};
+    }
     case "ADD_PART": {
       const sku=String(payload.partNumber||"").trim().toLowerCase();
       if(sku && (state.parts||[]).some(p=>String(p.partNumber||"").trim().toLowerCase()===sku)) return state;
@@ -1586,17 +1768,17 @@ function reducer(state, { type, payload }) {
       const sku=String(partNumber||"").trim().toLowerCase();
       const survivor=parts[keepIndex];
       if(!sku || String(survivor.partNumber||"").trim().toLowerCase()!==sku) return state;
-      const group=parts.filter(p=>String(p.partNumber||"").trim().toLowerCase()===sku);
+      const group=parts.filter(p=>partTextKey(p.partNumber)===sku && partTextKey(p.name)===partTextKey(survivor.name));
       if(group.length<2 || group.some(p=>String(p.unit||"ea").trim().toLowerCase()!==String(survivor.unit||"ea").trim().toLowerCase())) return state;
       const ids=new Set(group.map(p=>String(p.id??"")).filter(Boolean));
       // An ID shared by unrelated SKUs is ambiguous: do not rewrite its history.
-      if(parts.some(p=>String(p.partNumber||"").trim().toLowerCase()!==sku && ids.has(String(p.id)))) return state;
+      if(parts.some(p=>!group.includes(p) && ids.has(String(p.id)))) return state;
       const keepId=survivor.id || mergedId;
       if(!keepId) return state;
       const remap=partId=>ids.has(String(partId))?keepId:partId;
       const remapUsed=items=>Array.isArray(items)?items.map(item=>item && typeof item==="object"?{...item,partId:item.partId!=null?remap(item.partId):item.partId,inventoryPartId:item.inventoryPartId!=null?remap(item.inventoryPartId):item.inventoryPartId}:item):items;
       return {...state,
-        parts:parts.flatMap((p,i)=>String(p.partNumber||"").trim().toLowerCase()!==sku?[p]:i===keepIndex?[{...survivor,id:keepId,qty:finalQty}]:[]),
+        parts:parts.flatMap((p,i)=>!group.includes(p)?[p]:i===keepIndex?[{...survivor,id:keepId,qty:finalQty}]:[]),
         workOrders:(state.workOrders||[]).map(w=>({...w,partsUsed:remapUsed(w.partsUsed),parts:remapUsed(w.parts)})),
         pmTasks:(state.pmTasks||[]).map(t=>({...t,parts:remapUsed(t.parts)})),
       };
@@ -1812,7 +1994,7 @@ function reducer(state, { type, payload }) {
   }
 }
 
-const genId = p => ["PT","IS","SCH","PMT"].includes(p) ? `${p}-${crypto.randomUUID()}` : `${p}-${String(Date.now()).slice(-5)}`;
+const genId = p => ["PT","IS","SCH","PMT","LUB"].includes(p) ? `${p}-${crypto.randomUUID()}` : `${p}-${String(Date.now()).slice(-5)}`;
 const today = () => new Date().toISOString().split("T")[0];
 const isValidISODate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0,10) === String(value);
 const formatDateMMDDYYYY = (value = today()) => {
@@ -2725,13 +2907,13 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
   const [lubricantPick,setLubricantPick]=useState({id:"",qty:"",unit:"qt"});
   const [showNewFluid,setShowNewFluid]=useState(false);
   const [newFluid,setNewFluid]=useState({name:"",type:"Engine Oil",grade:"",containerQty:"",containerUnit:"gal",totalPrice:"",usedQty:"",usedUnit:"qt"});
-  const lubricantToGallons=(qty,unit)=>{const n=+qty||0;return unit==="gal"?n:unit==="qt"?n/4:unit==="L"?n/3.785411784:unit==="pail"?n*5:n;};
-  const lubricantCostPerGal=(l)=>{const n=+l.containerQty||0;const g=l.containerUnit==="gal"?n:l.containerUnit==="qt"?n/4:l.containerUnit==="L"?n/3.785411784:l.containerUnit==="drum"?n*55:n;return g>0?(+l.totalPrice||0)/g:0;};
+  const lubricantToGallons=fluidQuantityGallons;
+  const lubricantCostPerGal=fluidPurchaseCostPerGallon;
   const addLubricantLine=()=>{
     const l=(state.lubricants||[]).find(x=>String(x.id)===String(lubricantPick.id));
     if(!l)return alert("Select a lubricant or fluid.");
     const gallons=lubricantToGallons(lubricantPick.qty,lubricantPick.unit);
-    if(gallons<=0)return alert("Enter a valid quantity.");
+    if(!Number.isFinite(gallons)||gallons<=0)return alert("Enter a valid quantity in quarts, gallons or liters.");
     if(gallons>(+l.onHand||0))return alert(`Only ${(+l.onHand||0).toFixed(2)} gal available.`);
     const qty=+lubricantPick.qty; const cost=gallons*lubricantCostPerGal(l);
     const line={kind:"lubricant",lubricantId:l.id,name:l.name,partNumber:l.grade||"",qty,unit:lubricantPick.unit,unitCost:qty>0?cost/qty:0,gallons,fluidCost:cost,availableGallons:+l.onHand||0};
@@ -2744,7 +2926,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     if(!String(f.name||"").trim()) return alert("Enter a lubricant name.");
     const containerGallons=lubricantToGallons(f.containerQty,f.containerUnit);
     const usedGallons=lubricantToGallons(f.usedQty,f.usedUnit);
-    if(containerGallons<=0||usedGallons<=0||usedGallons>containerGallons) return alert("Enter valid received and used quantities (used cannot exceed received).");
+    if(!Number.isFinite(containerGallons)||!Number.isFinite(usedGallons)||containerGallons<=0||usedGallons<=0||usedGallons>containerGallons+1e-9||!Number.isFinite(Number(f.totalPrice))||Number(f.totalPrice)<0) return alert("Enter valid received and used quantities and purchase cost (used cannot exceed received).");
     const item={id:genId("LUB"),name:String(f.name).trim(),type:f.type,grade:f.grade,containerQty:+f.containerQty,containerUnit:f.containerUnit,totalPrice:+f.totalPrice||0,onHand:containerGallons};
     dispatch({type:"ADD_LUBRICANT",payload:item});
     const cost=containerGallons>0?(+item.totalPrice||0)*usedGallons/containerGallons:0;
@@ -3060,6 +3242,9 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const requestedQty = +(newPartForm.requestedQty || newPartForm.qty || 1);
     const newPart = { ...newPartForm, equipmentId:"", category:String(newPartForm.category||"").trim(), modelFit:String(newPartForm.modelFit||"").trim(), id:genId("PT"), qty:+(newPartForm.qty||requestedQty||0), unit:String(newPartForm.unit||"ea").trim()||"ea", unitCost:+(newPartForm.unitCost||0), minQty:+(newPartForm.minQty||1) };
     delete newPart.requestedQty;
+    const match=resolveInventoryPart(state.parts||[],newPart);
+    if(match.error)return alert(match.error);
+    if(match.part)return alert(`"${newPart.name}" already exists in inventory. Use Part From Inventory, or receive stock against the existing record.`);
     dispatch({ type:"ADD_PART", payload:newPart });
     setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[rowIdx]={name:newPart.name,partNumber:newPart.partNumber||"",qty:requestedQty||1,unit:newPart.unit||newPart.unitType||"ea",unitCost:newPart.unitCost,partId:newPart.id,availableQty:+(newPart.qty||0),partSearch:newPart.name||newPart.partNumber||""}; return {...f,partsUsed:arr}; });
     setNewPartForm({});
@@ -3150,16 +3335,26 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       if(!confirm(`Mileage Warning\n\nCurrent equipment mileage: ${currentMileage.toLocaleString()} mi\nYou entered: ${enteredMileage.toLocaleString()} mi\n\nThis reading is lower than the current recorded mileage. It will be saved on this work order but will NOT lower the equipment's current mileage.\n\nDo you want to proceed?`)) return;
     }
 
+    const fluidTotals=new Map();
     for(const item of (formWithLatestUsage.partsUsed||[]).filter(x=>x?.kind==="lubricant")){
-      const l=(state.lubricants||[]).find(x=>String(x.id)===String(item.lubricantId));
-      if(!l) continue;
+      const fluid=(state.lubricants||[]).find(row=>String(row.id)===String(item.lubricantId));
+      if(!fluid)return alert(`Select the inventory fluid again for "${item.name}".`);
       const gallons=lubricantToGallons(item.qty,item.unit);
-      const previousGallons=prevWO?.inventoryConsumed ? +((prevWO.partsUsed||[]).find(x=>x.kind==="lubricant"&&x.lubricantId===item.lubricantId)?.gallons||0) : 0;
-      if(gallons>(+l.onHand||0)+previousGallons) return alert(`Not enough ${l.name} in fluid inventory. Available: ${((+l.onHand||0)+previousGallons).toFixed(2)} gal.`);
+      if(!Number.isFinite(gallons)||gallons<0)return alert(`Enter a valid amount and unit for "${item.name}".`);
+      fluidTotals.set(String(fluid.id),(fluidTotals.get(String(fluid.id))||0)+gallons);
     }
-    const newParts = (formWithLatestUsage.partsUsed||[]).filter(p=>String(p?.name||"").trim()).map(raw=>{
+    for(const [fluidId,gallons] of fluidTotals){
+      const fluid=(state.lubricants||[]).find(row=>String(row.id)===fluidId);
+      const previousGallons=prevWO?.inventoryConsumed?(prevWO.partsUsed||[]).filter(row=>row.kind==="lubricant"&&String(row.lubricantId)===fluidId).reduce((sum,row)=>sum+Number(row.gallons||0),0):0;
+      if(gallons>Number(fluid.onHand||0)+previousGallons+1e-9)return alert(`Not enough ${fluid.name} in fluid inventory. Available: ${(Number(fluid.onHand||0)+previousGallons).toFixed(2)} gal.`);
+    }
+    const partPlan=planWorkOrderParts(state.parts||[],formWithLatestUsage.partsUsed||[],{historicalImport:!!formWithLatestUsage.historicalImport});
+    if(partPlan.error)return alert(partPlan.error);
+    const saveWithParts=workOrderAction=>partPlan.actions.length
+      ? dispatch({type:"SAVE_WO_WITH_PARTS",payload:{expectedParts:JSON.stringify(state.parts||[]),actions:partPlan.actions,workOrderAction}})
+      : dispatch(workOrderAction);
+    const newParts = partPlan.partsUsed.map(raw=>{
       const p = {...raw};
-      const nameKey = String(p.name||"").trim().toLowerCase();
       if(p.kind==="lubricant" && p.lubricantId) {
         const l=(state.lubricants||[]).find(x=>String(x.id)===String(p.lubricantId));
         if(!l) return p;
@@ -3167,13 +3362,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
         const cost=gallons*lubricantCostPerGal(l);
         return {...p,name:l.name,partNumber:l.grade||p.partNumber||"",gallons,unitCost:(+p.qty||0)>0?cost/(+p.qty):0,fluidCost:cost,availableGallons:+l.onHand||0};
       }
-      let inv = p.partId ? (state.parts||[]).find(x=>x.id===p.partId) : (state.parts||[]).find(x=>String(x.name||"").trim().toLowerCase()===nameKey || (p.partNumber && String(x.partNumber||"").trim().toLowerCase()===String(p.partNumber).trim().toLowerCase()));
-      const receivedQty = Math.max(0, +(p.receivedQty||0));
-      const usedQty = Math.max(0, +(p.qty||0));
-      const unitCost = +(p.unitCost||0);
-      if(!inv){ inv = { id:genId("PT"), name:String(p.name||"").trim(), partNumber:p.partNumber||"", qty:receivedQty, unit:p.unit||"ea", unitCost, minQty:1, category:p.category||"", vendor:p.vendor||"" }; dispatch({type:"ADD_PART", payload:inv}); }
-      else if(receivedQty>0 && !p.receiptApplied) dispatch({type:"UPDATE_PART", payload:{...inv, qty:+(inv.qty||0)+receivedQty, unitCost:unitCost || +(inv.unitCost||0), unit:p.unit||inv.unit||"ea"}});
-      return {...p, partId:inv.id, partNumber:p.partNumber||inv.partNumber||"", unit:p.unit||inv.unit||"ea", unitCost:unitCost || +(inv.unitCost||0), qty:usedQty, receivedQty, receiptApplied:p.receiptApplied || receivedQty>0, availableQty:+(inv.qty||0)+((receivedQty>0&&!p.receiptApplied)?receivedQty:0)};
+      return p;
     });
     formWithLatestUsage.partsUsed = newParts;
     const partsTotal = newParts.reduce((s,p)=>s+lineItemTotal(p),0);
@@ -3190,7 +3379,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
         if(!completedDate) return;
         payload = { ...payload, completed:completedDate, completedDate:completedDate, equipmentStatus:"Fully Operational" };
       }
-      dispatch({type:"UPDATE_WO", payload});
+      saveWithParts({type:"UPDATE_WO", payload});
       if(isClosingNow) {
         setTimeout(() => {
           if(confirm(`Work order ${payload.id || payload.woNumber || ""} was completed. Print it now?`)) printWO(payload);
@@ -3199,7 +3388,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     } else {
       const nextType = formWithLatestUsage.woType || "Repair";
       const nextId = genWOId(formWithLatestUsage.equipment, nextType);
-      dispatch({type:"ADD_WO", payload:{...formWithLatestUsage, created:normalizedCreatedDate, due:normalizedDueDate, woType:nextType, title:formWithLatestUsage.faultDescription||nextType, faultEnabled:true, id:nextId, woNumber:nextId, outsideServices, partsCost:partsTotal, outsideServicesCost:outsideServicesSubtotal}});
+      saveWithParts({type:"ADD_WO", payload:{...formWithLatestUsage, created:normalizedCreatedDate, due:normalizedDueDate, woType:nextType, title:formWithLatestUsage.faultDescription||nextType, faultEnabled:true, id:nextId, woNumber:nextId, outsideServices, partsCost:partsTotal, outsideServicesCost:outsideServicesSubtotal}});
     }
     // A higher/current WO meter reading becomes the equipment's current usage and feeds PM calculations.
     if(meterAsset && !formWithLatestUsage.usageNA) {
@@ -3664,15 +3853,14 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
             <div key={idx}>
               <div style={{ display:"grid", gridTemplateColumns:(p.partId||p.kind==="lubricant")?"minmax(180px,1fr) 82px 96px 110px auto auto":"minmax(150px,1fr) 115px 75px 75px 90px 100px 100px auto auto", gap:8, marginBottom:4, alignItems:"center" }}>
                 <div style={{ position:"relative" }}>
-                  <input style={inp} placeholder="Part / lubricant name or pick from inventory..." value={p.name||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]={...arr[idx],name:e.target.value,partSearch:e.target.value,partId:undefined,availableQty:undefined,partNumber:arr[idx]?.partNumber||""}; return {...f,partsUsed:arr}; })} />
+                  <input style={inp} placeholder="Part / lubricant name or pick from inventory..." value={p.name||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]=changeWorkOrderPartName(arr[idx],e.target.value); return {...f,partsUsed:arr}; })} />
                   {p.partId && <span style={{ position:"absolute", right:8, top:"50%", transform:"translateY(-50%)", fontFamily:T.mono, fontSize:9, color:T.green }}>inv</span>}
                 </div>
                 {!p.partId && p.kind!=="lubricant" && <input style={{...inp, minWidth:90}} placeholder="Part # (optional)" aria-label="Part number" value={p.partNumber||""} onChange={e=>setForm(f=>{const arr=[...(f.partsUsed||[])];arr[idx]={...arr[idx],partNumber:e.target.value};return {...f,partsUsed:arr};})}/>}
-                <input style={{ ...inp, textAlign:"center" }} type="number" min="0" step="0.01" placeholder="Used" title="Quantity used on this work order" value={p.qty||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]={...arr[idx],qty:e.target.value}; return {...f,partsUsed:arr}; })} />
+                <input style={{ ...inp, textAlign:"center" }} type="number" min="0" step="0.01" placeholder="Used" title="Quantity used on this work order" value={p.qty||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]=arr[idx].kind==="lubricant"?priceWorkOrderFluid({...arr[idx],qty:e.target.value},state.lubricants||[]):{...arr[idx],qty:e.target.value}; return {...f,partsUsed:arr}; })} />
                 {!p.partId && p.kind!=="lubricant" && <input style={{ ...inp, textAlign:"center" }} type="number" min="0" step="0.01" placeholder="Received" title="Quantity purchased/received into inventory" value={p.receivedQty||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]={...arr[idx],receivedQty:e.target.value,receiptApplied:false}; return {...f,partsUsed:arr}; })} />}
-                <select style={sel} value={p.unit||"ea"} onChange={e=>handleUnitSelectChange(e.target.value, p.unit||"ea", v=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]={...arr[idx],unit:v}; return {...f,partsUsed:arr}; }))}>
-                  {getUnitOptionsFromState(state).map(u=><option key={u} value={u}>{u}</option>)}
-                  <option value="__new_unit__">+ Add new...</option>
+                <select aria-label={p.kind==="lubricant"?"Oil unit":"Part unit"} style={sel} value={p.unit||"ea"} onChange={e=>handleUnitSelectChange(e.target.value, p.unit||"ea", v=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]=arr[idx].kind==="lubricant"?priceWorkOrderFluid({...arr[idx],unit:v},state.lubricants||[]):{...arr[idx],unit:v}; return {...f,partsUsed:arr}; }))}>
+                  {p.kind==="lubricant"?<><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option>{!["qt","gal","L"].includes(p.unit)&&<option value={p.unit}>{p.unit} (saved unit)</option>}</>:<>{getUnitOptionsFromState(state).map(u=><option key={u} value={u}>{u}</option>)}<option value="__new_unit__">+ Add new...</option></>}
                 </select>
                 <input style={inp} {...decimalInputAttrs({ placeholder:"Cost / each" })} title="Enter cost per each OR total purchase cost" value={p.unitCost||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; const unitCost=sanitizeDecimalInput(e.target.value); const rq=+(arr[idx]?.receivedQty||0); arr[idx]={...arr[idx],unitCost,totalPurchaseCost:rq&&unitCost!==""?String(rq*(+unitCost)):arr[idx]?.totalPurchaseCost||""}; return {...f,partsUsed:arr}; })} />
                 {!p.partId && p.kind!=="lubricant" && <input style={inp} {...decimalInputAttrs({ placeholder:"Total purchase $" })} title="Enter total purchase cost OR cost per each" value={p.totalPurchaseCost||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; const totalPurchaseCost=sanitizeDecimalInput(e.target.value); const rq=+(arr[idx]?.receivedQty||0); arr[idx]={...arr[idx],totalPurchaseCost,unitCost:rq&&totalPurchaseCost!==""?String((+totalPurchaseCost)/rq):arr[idx]?.unitCost||""}; return {...f,partsUsed:arr}; })} />}
@@ -3702,7 +3890,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
                       });
                       const matched = searchable.filter(pt=>pt.modelFit&&eqKey&&pt.modelFit.toLowerCase().split(",").some(m=>eqKey.includes(m.trim().toLowerCase())||m.trim().toLowerCase().includes(eqKey)));
                       const other   = searchable.filter(pt=>!matched.find(m=>m.id===pt.id));
-                      const setPartSearch = (value) => setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]={...arr[idx],partSearch:value,name:value,partId:undefined,availableQty:undefined,partNumber:undefined}; return {...f,partsUsed:arr}; });
+                      const setPartSearch = (value) => setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]=changeWorkOrderPartName(arr[idx],value); return {...f,partsUsed:arr}; });
                       const renderRow = (pt, highlight) => (
                         <button key={pt.id} onClick={()=>{ addPartFromInventory(pt,idx); setShowNewPart(null); }} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"6px 10px", background:highlight?"#f0fdf4":"#fff", border:`1px solid ${highlight?"#86efac":T.border}`, borderRadius:6, cursor:"pointer", textAlign:"left", fontFamily:T.sans, fontSize:12 }}>
                           <span><b>{pt.name}</b> <span style={{ color:T.muted, fontSize:11 }}>{pt.partNumber?`#${pt.partNumber}`:"No part #"}</span> {highlight&&<span style={{ color:T.green, fontSize:10, fontWeight:700 }}>Model Match</span>}</span>
@@ -3741,22 +3929,27 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
               )}
             </div>
           ))}
-          {!showPartAddChoice ? (
-            <button onClick={()=>setShowPartAddChoice(true)} style={{ background:"none", border:`1px dashed ${T.borderHi}`, borderRadius:6, padding:"9px 16px", color:T.accent, cursor:"pointer", fontFamily:T.sans, fontSize:12, fontWeight:700, width:"100%" }}>
-              + Add Part / Lubricant
-            </button>
-          ) : (
-            <div style={{ position:"relative", border:`1px solid ${T.border}`, borderRadius:9, padding:"12px 42px 12px 12px", background:T.card }}>
-              <button type="button" onClick={()=>setShowPartAddChoice(false)} title="Close" aria-label="Close add part choices" style={{ position:"absolute", top:8, right:8, width:26, minWidth:26, maxWidth:26, height:26, padding:0, display:"inline-flex", alignItems:"center", justifyContent:"center", border:`1px solid ${T.border}`, borderRadius:999, background:T.grayLt, color:T.text, cursor:"pointer", fontSize:15, lineHeight:1, fontWeight:700 }}>×</button>
-              <div style={{ fontFamily:T.sans, fontSize:12, fontWeight:800, color:T.text, marginBottom:9 }}>Add a part or lubricant / fluid</div>
-              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))", gap:8 }}>
-                <button type="button" onClick={()=>{ const idx=(form.partsUsed||[]).length; setForm(f=>({...f,partsUsed:[...(f.partsUsed||[]),{name:"",qty:1,receivedQty:"",unit:"ea",unitCost:"",totalPurchaseCost:"",receiptApplied:false}]})); setShowNewPart(idx); setShowPartAddChoice(false); }} style={{ ...inp, padding:"12px", cursor:"pointer", textAlign:"left", fontWeight:700, color:T.accent, background:T.grayLt }}>🔎 Use Part From Inventory<div style={{ marginTop:4, fontSize:10, fontWeight:400, color:T.muted }}>Search existing stock and enter quantity used.</div></button>
-                <button type="button" onClick={()=>{ setForm(f=>({...f,partsUsed:[...(f.partsUsed||[]),{name:"",qty:1,receivedQty:"",unit:"ea",unitCost:"",totalPurchaseCost:"",receiptApplied:false}]})); setShowNewPart(null); setShowPartAddChoice(false); }} style={{ ...inp, padding:"12px", cursor:"pointer", textAlign:"left", fontWeight:700, color:T.accent, background:T.grayLt }}>＋ Add New Part<div style={{ marginTop:4, fontSize:10, fontWeight:400, color:T.muted }}>Enter the part, quantity received/used, and purchase cost.</div></button>
-                <button type="button" onClick={()=>{setShowNewFluid(true);setShowPartAddChoice(false);}} style={{ ...inp, padding:"12px", cursor:"pointer", textAlign:"left", fontWeight:700, color:T.accent, background:T.grayLt }}>＋ Add New Lubricant / Fluid<div style={{ marginTop:4, fontSize:10, fontWeight:400, color:T.muted }}>Receive oil or fluid into inventory and use some on this work order.</div></button>
-                <button type="button" onClick={()=>{setShowLubricantPicker(true);setShowPartAddChoice(false);}} style={{ ...inp, padding:"12px", cursor:"pointer", textAlign:"left", fontWeight:700, color:T.accent, background:T.grayLt }}>🛢 Use Lubricant / Fluid<div style={{ marginTop:4, fontSize:10, fontWeight:400, color:T.muted }}>Select oil, coolant or another fluid and enter the amount used.</div></button>
-              </div>
-            </div>
-          )}
+          <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(200px,1fr))",gap:8,marginTop:8}}>
+            <Btn variant="secondary" onClick={()=>{setShowNewFluid(false);setShowLubricantPicker(false);setShowPartAddChoice("inventory");}}>Use Part / Oil from Inventory</Btn>
+            <Btn variant="secondary" onClick={()=>{setShowNewFluid(false);setShowLubricantPicker(false);setShowPartAddChoice("new");}}>Add New Part / Oil</Btn>
+          </div>
+          {showPartAddChoice&&<div style={{marginTop:10,padding:12,border:`1px solid ${T.border}`,borderRadius:8,background:T.card}}>
+            <Field label={showPartAddChoice==="inventory"?"Use from inventory":"Add new item"}><select aria-label="Choose part or oil" style={sel} value="" onChange={event=>{
+              const kind=event.target.value;
+              if(!kind)return;
+              if(kind==="oil"){
+                if(showPartAddChoice==="inventory"){setLubricantPick({id:"",qty:"",unit:"qt"});setShowLubricantPicker(true);}
+                else {setNewFluid({name:"",type:"Engine Oil",grade:"",containerQty:"",containerUnit:"gal",totalPrice:"",usedQty:"",usedUnit:"qt"});setShowNewFluid(true);}
+              } else {
+                const index=(form.partsUsed||[]).length;
+                setForm(current=>({...current,partsUsed:[...(current.partsUsed||[]),{name:"",qty:1,receivedQty:"",unit:"ea",unitCost:"",totalPurchaseCost:"",receiptApplied:false}]}));
+                setNewPartForm({});setShowNewPart(showPartAddChoice==="inventory"?index:null);
+              }
+              setShowPartAddChoice(false);
+            }}><option value="">Choose Part or Oil / Fluid…</option><option value="part">Part</option><option value="oil">Oil / Fluid</option></select></Field>
+            <Btn small variant="secondary" onClick={()=>setShowPartAddChoice(false)}>Cancel</Btn>
+          </div>}
+
         </div>
 
 
@@ -3770,8 +3963,10 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
             <Field label="Quantity Received"><input style={inp} type="number" min="0" step="0.01" value={newFluid.containerQty} onChange={e=>setNewFluid(f=>({...f,containerQty:e.target.value}))}/></Field>
             <Field label="Received Unit"><select style={sel} value={newFluid.containerUnit} onChange={e=>setNewFluid(f=>({...f,containerUnit:e.target.value}))}><option value="gal">Gallons</option><option value="qt">Quarts</option><option value="L">Liters</option></select></Field>
             <Field label="Total Purchase Cost"><input style={inp} type="number" min="0" step="0.01" value={newFluid.totalPrice} onChange={e=>setNewFluid(f=>({...f,totalPrice:e.target.value}))}/></Field>
-            <Field label="Amount Used"><div style={{display:"flex",gap:5}}><input aria-label="Amount used" style={{...inp,width:75,minWidth:0,flex:1}} type="number" min="0" step="0.01" value={newFluid.usedQty} onChange={e=>setNewFluid(f=>({...f,usedQty:e.target.value}))}/><select aria-label="Unit used" style={{...sel,width:95,minWidth:0,flex:1}} value={newFluid.usedUnit} onChange={e=>setNewFluid(f=>({...f,usedUnit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option><option value="pail">5-gal Pail</option></select></div></Field>
-          </div><div style={{display:"flex",gap:8,marginTop:10}}><Btn small onClick={addNewFluidToWO}>Add & Use Fluid</Btn><Btn small variant="secondary" onClick={()=>setShowNewFluid(false)}>Cancel</Btn></div>
+            <Field label="Amount Used"><div style={{display:"flex",gap:5}}><input aria-label="Amount used" style={{...inp,width:75,minWidth:0,flex:1}} type="number" min="0" step="0.01" value={newFluid.usedQty} onChange={e=>setNewFluid(f=>({...f,usedQty:e.target.value}))}/><select aria-label="Unit used" style={{...sel,width:95,minWidth:0,flex:1}} value={newFluid.usedUnit} onChange={e=>setNewFluid(f=>({...f,usedUnit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option></select></div></Field>
+          </div>
+          {Number(newFluid.containerQty)>0&&Number(newFluid.usedQty)>0&&Number.isFinite(fluidQuantityGallons(newFluid.usedQty,newFluid.usedUnit))&&<div role="status" style={{marginTop:10,fontSize:13,fontWeight:700}}>Cost for {newFluid.usedQty} {newFluid.usedUnit}: {moneyFmt(fluidQuantityGallons(newFluid.usedQty,newFluid.usedUnit)*fluidPurchaseCostPerGallon(newFluid))}</div>}
+          <div style={{display:"flex",gap:8,marginTop:10}}><Btn small onClick={addNewFluidToWO}>Add & Use Fluid</Btn><Btn small variant="secondary" onClick={()=>setShowNewFluid(false)}>Cancel</Btn></div>
         </div>}
         {showLubricantPicker&&<div style={{gridColumn:"span 2",marginBottom:14,border:`1px solid ${T.border}`,borderRadius:8,padding:12,background:T.grayLt}}>
           <div style={{fontWeight:800,marginBottom:8}}>Use Lubricant / Fluid From Inventory</div>
@@ -3780,6 +3975,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
             <Field label="Amount / Unit"><div style={{display:"flex",gap:5,minWidth:0}}><input aria-label="Fluid amount" style={{...inp,width:72,minWidth:0,flex:"1 1 70px"}} type="number" min="0" step="0.01" value={lubricantPick.qty} onChange={e=>setLubricantPick(x=>({...x,qty:e.target.value}))}/><select aria-label="Fluid unit" style={{...sel,width:98,minWidth:0,flex:"1 1 90px"}} value={lubricantPick.unit} onChange={e=>setLubricantPick(x=>({...x,unit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option></select></div></Field>
             <Btn small onClick={addLubricantLine}>Add Fluid</Btn><Btn small variant="secondary" onClick={()=>setShowLubricantPicker(false)}>Cancel</Btn>
           </div>
+          {lubricantPick.id&&Number(lubricantPick.qty)>0&&<div role="status" style={{marginTop:10,fontSize:13,fontWeight:700}}>Cost for {lubricantPick.qty} {lubricantPick.unit}: {moneyFmt(fluidQuantityGallons(lubricantPick.qty,lubricantPick.unit)*fluidPurchaseCostPerGallon((state.lubricants||[]).find(fluid=>String(fluid.id)===String(lubricantPick.id))||{}))}</div>}
         </div>}
 
         {/* Outside Services */}
@@ -5908,8 +6104,8 @@ function Parts({ state, dispatch }) {
     current.filter(x=>!next.some(n=>n.id===x.id)).forEach(x=>dispatch({type:"DELETE_LUBRICANT",payload:x.id}));
     next.forEach(x=>dispatch({type:current.some(c=>c.id===x.id)?"UPDATE_LUBRICANT":"ADD_LUBRICANT",payload:x}));
   };
-  const toGallons=(qty,unit)=>{const n=+qty||0;if(unit==="gal")return n;if(unit==="qt")return n/4;if(unit==="L")return n/3.785411784;if(unit==="drum")return n*55;return n;};
-  const lubCostPerGal=(l)=>{const g=toGallons(l.containerQty,l.containerUnit);return g>0?(+l.totalPrice||0)/g:0;};
+  const toGallons=fluidQuantityGallons;
+  const lubCostPerGal=fluidPurchaseCostPerGallon;
   const addLubricant=()=>{
     if(!String(lubForm.name||"").trim())return alert("Enter a lubricant/fluid name.");
     if((+lubForm.containerQty||0)<=0)return alert("Enter the container quantity.");
@@ -5981,35 +6177,33 @@ function Parts({ state, dispatch }) {
       alert(`Part #${form.partNumber} already exists in inventory. Edit the existing part or receive stock against it instead of creating a duplicate.`);
       return;
     }
+    if(!existing) {
+      const match=resolveInventoryPart(parts,form);
+      if(match.error)return alert(match.error);
+      if(match.part)return alert(`"${form.name}" is already in inventory. Edit that record or receive stock against it.`);
+    }
     const cleanForm = { ...form, category:String(form.category||"").trim(), unit:String(form.unit||"ea").trim()||"ea", qty:+form.qty||0, unitCost:+form.unitCost||0, minQty:+form.minQty||0, lowStockAlert:form.lowStockAlert!==false, equipmentId:String(form.equipmentId||"") };
     modal==="add"
       ? dispatch({type:"ADD_PART",  payload:{...cleanForm,id:genId("PT")}})
       : dispatch({type:"UPDATE_PART",payload:cleanForm});
     setModal(null);
   };
-  const duplicateGroups=Object.values(parts.reduce((groups,p)=>{
-    const key=String(p.partNumber||"").trim().toLowerCase();
-    if(key)(groups[key] ||= []).push(p);
-    return groups;
-  },Object.create(null))).filter(group=>group.length>1);
-  const reconcileDuplicates=()=>{
-    if(!duplicateGroups.length)return alert("No duplicate part numbers found.");
-    const group=duplicateGroups[0];
-    const details=group.map((p,i)=>`${i+1}. ${p.name||"Part"} — ID ${p.id} — ${p.qty||0} ${p.unit||"ea"} — ${p.location||"No location"}`).join("\n");
-    const chosen=prompt(`Duplicate SKU: ${group[0].partNumber}\n\n${details}\n\nEnter the NUMBER of the record to keep (Cancel = no changes).`);
-    if(chosen===null)return;
-    const index=Number(chosen)-1;
-    if(!Number.isInteger(index)||index<0||index>=group.length)return alert("Invalid selection; nothing changed.");
-    const keep=group[index];
-    if(group.some(p=>String(p.unit||"ea").trim().toLowerCase()!==String(keep.unit||"ea").trim().toLowerCase()))return alert("Unit types differ. Correct the units before merging.");
-    const groupIds=new Set(group.map(p=>String(p.id??"")).filter(Boolean));
-    if(parts.some(p=>!group.includes(p) && groupIds.has(String(p.id)))) return alert("A record ID is shared with a different part number. Nothing was merged because its work-order references need review.");
-    const raw=prompt(`Physical stock reconciliation for ${keep.partNumber}:\nCurrent duplicate counts: ${group.map(p=>p.qty||0).join(" + ")}\n\nEnter the VERIFIED total physically on hand. Counts are NOT automatically added because duplicates may represent the same stock.`,String(keep.qty||0));
-    if(raw===null)return;
-    const qty=Number(raw);
-    if(!raw.trim() || !Number.isFinite(qty)||qty<0)return alert("Enter a valid nonnegative physical quantity.");
-    if(!confirm(`MERGE ${group.length} records for ${keep.partNumber}?\nKeep ID: ${keep.id}\nRemove ${group.length-1} duplicate records\nSet stock to ${qty} ${keep.unit||"ea"}\n\nExisting work order part references will be redirected. Back up your data before proceeding.`))return;
-    dispatch({type:"MERGE_DUPLICATE_PARTS",payload:{keepIndex:parts.indexOf(keep),partNumber:keep.partNumber,expectedParts:JSON.stringify(parts),mergedId:keep.id || genId("PT"),finalQty:qty}});
+  const cleanupPlan=getPartCleanupPlan(parts);
+  const [cleanupChoices,setCleanupChoices]=useState({});
+  const [cleanupSnapshot,setCleanupSnapshot]=useState("");
+  const openPartCleanup=()=>{
+    const choices={};
+    cleanupPlan.duplicates.forEach(group=>{choices[group.key]={keepId:group.rows[0].id,qty:group.defaultQty};});
+    setCleanupChoices(choices);setCleanupSnapshot(JSON.stringify(parts));setModal("cleanup");
+  };
+  const applyCleanup=()=>{
+    if(cleanupSnapshot!==JSON.stringify(parts))return alert("Inventory changed while this preview was open. Close and reopen Clean Duplicate Parts to review the latest records.");
+    for(const group of cleanupPlan.duplicates.filter(group=>group.sameUnits)){
+      const raw=String(cleanupChoices[group.key]?.qty??"").trim();
+      if(!raw||!Number.isFinite(Number(raw))||Number(raw)<0)return alert(`Enter the correct stock count for "${group.rows[0].name}" before applying cleanup.`);
+    }
+    dispatch({type:"CLEANUP_PART_DUPLICATES",payload:{expectedParts:cleanupSnapshot,choices:cleanupChoices}});
+    setModal(null);
   };
   const del = id => { if(confirm("Delete part?")) dispatch({type:"DELETE_PART",payload:id}); };
 
@@ -6052,9 +6246,9 @@ function Parts({ state, dispatch }) {
   const savePO = () => {
     const valid = poForm.parts.filter(p=>p.name.trim());
     if(!valid.length) return alert("Add at least one part.");
-    valid.forEach(p=>{
-      dispatch({type:"ADD_PART",payload:{...p,equipmentId:"",category:String(p.category||"").trim(),id:genId("PT"),qty:+p.qty||0,unit:String(p.unit||"ea").trim()||"ea",unitCost:+p.unitCost||0,minQty:1,lowStockAlert:true,vendor:poForm.vendor,poNumber:poForm.poNumber,dateReceived:poForm.date,modelFit:String(p.modelFit||"").trim()}});
-    });
+    const planned=planWorkOrderParts(parts,valid.map(part=>({...part,qty:0,receivedQty:part.qty,receiptApplied:false})),{purchaseMetadata:{vendor:poForm.vendor,poNumber:poForm.poNumber,dateReceived:poForm.date,lowStockAlert:true}});
+    if(planned.error)return alert(planned.error);
+    dispatch({type:"APPLY_PART_ACTIONS",payload:{expectedParts:JSON.stringify(parts),actions:planned.actions}});
     setModal(null);
     setPoForm({poNumber:"",vendor:"",date:today(),parts:[{name:"",partNumber:"",category:"",qty:"",unit:"ea",unitCost:"",location:"",modelFit:""}]});
   };
@@ -6100,7 +6294,7 @@ function Parts({ state, dispatch }) {
           </Card>
         ))}
       </div>
-      {duplicateGroups.length>0&&<div role="alert" style={{padding:14,marginBottom:12,border:`1px solid ${T.amber}`,borderRadius:10,background:T.card}}><b>Inventory reconciliation: {duplicateGroups.length} duplicate part number group(s) detected.</b><div style={{fontSize:12,color:T.subtext,margin:"6px 0"}}>Review each group, choose the record to retain, and enter a verified physical count. Nothing is merged automatically.</div><Btn small onClick={reconcileDuplicates}>Review & Merge First Duplicate Group</Btn></div>}
+      {(cleanupPlan.conflicts.length>0||cleanupPlan.duplicates.length>0)&&<div style={{marginBottom:14,padding:12,border:`1px solid ${T.amber}`,borderRadius:10,background:T.card}}><b>Duplicate inventory records need cleanup.</b><div style={{fontSize:12,color:T.subtext,margin:"6px 0"}}>{cleanupPlan.conflicts.length} number(s) shared by different names · {cleanupPlan.duplicates.length} same-name, same-number group(s).</div><Btn small onClick={openPartCleanup}>Clean Duplicate Parts</Btn></div>}
       <div style={{ display:"flex", justifyContent:"space-between", marginBottom:12, gap:8, flexWrap:"wrap" }}>
         <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
           <input style={{ ...inp, maxWidth:240 }} placeholder="Search parts..." value={search} onChange={e=>setSearch(e.target.value)} />
@@ -6227,6 +6421,13 @@ function Parts({ state, dispatch }) {
       </Card>
 
       </>}
+      {modal==="cleanup" && <Modal title="Clean Duplicate Parts" onClose={()=>setModal(null)}>
+        <p style={{fontSize:13,lineHeight:1.5}}>Review the cleanup below. Different names keep their records and stock, with the reused part number left blank. Same-name, same-number duplicates become one record. Stock counts are never added automatically.</p>
+        {cleanupPlan.conflicts.map(group=><div key={group.number} style={{border:`1px solid ${T.border}`,borderRadius:8,padding:12,marginBottom:10}}><b>Clear reused number: {group.rows[0].partNumber}</b><div style={{fontSize:12,marginTop:6}}>{group.rows.map(row=><div key={row.id}>{row.name} · {row.qty??0} {row.unit||"ea"}</div>)}</div><div style={{fontSize:12,color:T.muted,marginTop:6}}>This number will be blank on every inventory record in this group.</div></div>)}
+        {cleanupPlan.duplicates.map(group=><div key={group.key} style={{border:`1px solid ${T.border}`,borderRadius:8,padding:12,marginBottom:10}}><b>{group.rows[0].name} · #{group.rows[0].partNumber}</b><div style={{fontSize:12,margin:"6px 0"}}>{group.rows.length} matching records · Current counts: {group.rows.map(row=>`${row.qty??0} ${row.unit||"ea"}`).join(" / ")}</div>{!group.sameUnits?<div role="alert" style={{fontSize:12,color:T.red}}>Units differ. These records will stay separate. Correct their units before consolidating.</div>:<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(200px,1fr))",gap:8}}><Field label="Record to keep"><select style={sel} value={cleanupChoices[group.key]?.keepId||""} onChange={event=>setCleanupChoices(values=>({...values,[group.key]:{...values[group.key],keepId:event.target.value}}))}>{group.rows.map(row=><option key={row.id} value={row.id}>{row.id} · {row.location||"No location"} · ${Number(row.unitCost||0).toFixed(2)} each</option>)}</select></Field><Field label={`Correct stock on hand (${group.rows[0].unit||"ea"})`}><input style={inp} type="number" min="0" step="any" value={cleanupChoices[group.key]?.qty??""} placeholder="Enter the actual count" onChange={event=>setCleanupChoices(values=>({...values,[group.key]:{...values[group.key],qty:event.target.value}}))}/></Field></div>}</div>)}
+        <p style={{fontSize:12,color:T.muted}}>Existing work-order references will follow the retained record. Historical names, numbers, quantities used, and costs stay as recorded. A copy of the original inventory is retained in your saved workspace cleanup history.</p>
+        <div style={{display:"flex",gap:8,justifyContent:"flex-end",marginTop:14}}><Btn variant="secondary" onClick={()=>setModal(null)}>Cancel</Btn><Btn onClick={applyCleanup}>Apply Cleanup</Btn></div>
+      </Modal>}
       {(modal==="add"||typeof modal==="object"&&modal!==null&&modal.id)&&(
         <Modal title={modal==="add"?"Add Part":`Edit — ${form.partNumber||form.name}`} onClose={()=>setModal(null)}>
           <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:"0 16px" }}>
