@@ -1,4 +1,4 @@
-// MaintForge Stable Single-Site Rebuild v2 — legacy-data compatible, explicit scheduling, local-first persistence
+// MaintForge 2026-12-03 — PM assignment identity repair, individual deletion and save queue reliability
 import { useState, useReducer, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import React from "react";
@@ -634,12 +634,62 @@ function blankUserState(ownerUserId="") {
   };
 }
 
+// Repair legacy bulk assignments without deleting or moving any saved schedule.
+// Deterministic IDs keep the repair stable until the next confirmed cloud save.
+function repairPMScheduleIds(state={}) {
+  const rows=state.pmSchedules||[];
+  const reserved=new Set(rows.map(row=>String(row.id??"")));
+  const seen=new Set();
+  const changes=new Map();
+  const pmSchedules=rows.map((row,index)=>{
+    const oldId=String(row.id??"");
+    let id=oldId;
+    if(!id || seen.has(id)) {
+      const base=`${oldId||"SCH"}~PMR-${index+1}`;
+      id=base;
+      let suffix=1;
+      while(reserved.has(id)||seen.has(id)) id=`${base}-${suffix++}`;
+      reserved.add(id);
+      if(!changes.has(oldId)) changes.set(oldId,[]);
+      changes.get(oldId).push({...row,id});
+    }
+    seen.add(id);
+    return id===oldId ? row : {...row,id};
+  });
+  if(!changes.size) return state;
+  // Shared legacy IDs are ambiguous. Resolve links only when equipment/task
+  // identifies exactly one row; otherwise retain the original link and history.
+  const resolve=(id,record)=>{
+    if(id==null || !changes.has(String(id))) return id;
+    const candidates=pmSchedules.filter(row=>String(row.id)===String(id)||changes.get(String(id)).some(changed=>changed.id===row.id));
+    const equipmentId=record.equipmentId??record.equipment;
+    const taskId=record.pmTaskId??record.taskId;
+    const matches=candidates.filter(row=>equipmentId!=null && String(row.equipmentId)===String(equipmentId) && (taskId==null||String(row.taskId)===String(taskId)));
+    return matches.length===1 ? matches[0].id : id;
+  };
+  const repairLinks=record=>({...record,
+    ...(record.scheduleId!=null?{scheduleId:resolve(record.scheduleId,record)}:{}),
+    ...(Array.isArray(record.pmScheduleIds)?{pmScheduleIds:record.pmScheduleIds.map(id=>resolve(id,record))}:{})
+  });
+  return {...state,pmSchedules,
+    workOrders:(state.workOrders||[]).map(repairLinks),
+    preventiveMaintenance:(state.preventiveMaintenance||[]).map(repairLinks)
+  };
+}
+
+function pmAssignmentKey(row={}) {
+  const taskKey=row.taskId!=null && row.taskId!==""
+    ? ["task",String(row.taskId)]
+    : ["legacy",String(row.task||""),String(row.id??"")];
+  return JSON.stringify([String(row.equipmentId??""),taskKey]);
+}
+
 function normalizeLoadedUserState(data={}, ownerUserId="") {
   if(!data || typeof data !== "object" || Array.isArray(data)) return blankUserState(ownerUserId);
   // Never discard real saved data just because the owner id changed or an invite/test account touched it.
   // Keep the records and attach them to the currently signed-in account during save.
   const merged = { ...blankUserState(ownerUserId), ...data, ownerUserId: ownerUserId || data.ownerUserId || "" };
-  return migrateLegacyDataToSingleLocation(autoAssignLegacyDataToDefaultLocation(merged));
+  return repairPMScheduleIds(migrateLegacyDataToSingleLocation(autoAssignLegacyDataToDefaultLocation(merged)));
 }
 
 
@@ -1195,7 +1245,7 @@ const MAINTFORGE_SINGLE_SITE_ID = "MAIN-LOCATION";
 const MAINTFORGE_SINGLE_SITE_NAME = "Main Location";
 
 function normalizeMaintForgeSingleSite(input={}) {
-  const state = { ...INIT, ...(input || {}) };
+  const state = repairPMScheduleIds({ ...INIT, ...(input || {}) });
   const existing = (state.locations || [])[0] || {};
   const site = {
     ...existing,
@@ -1562,9 +1612,36 @@ function reducer(state, { type, payload }) {
     }
     case "UPDATE_PM":     return { ...state, preventiveMaintenance: state.preventiveMaintenance.map(p => p.id===payload.id ? payload : p) };
     case "ADD_PM":        return { ...state, preventiveMaintenance: [...state.preventiveMaintenance, payload] };
-    case "ADD_PM_SCHEDULE":   return { ...state, pmSchedules: [...(state.pmSchedules||[]), payload] };
-    case "UPDATE_PM_SCHEDULE":return { ...state, pmSchedules: (state.pmSchedules||[]).map(s=>s.id===payload.id?payload:s) };
-    case "DELETE_PM_SCHEDULE":return { ...state, pmSchedules: (state.pmSchedules||[]).filter(s=>s.id!==payload) };
+    case "ADD_PM_SCHEDULE":
+    case "ADD_PM_SCHEDULES": {
+      const repaired=repairPMScheduleIds(state);
+      const pmSchedules=[...(repaired.pmSchedules||[])];
+      const keys=new Set(pmSchedules.map(pmAssignmentKey));
+      const ids=new Set(pmSchedules.map(row=>String(row.id)));
+      const incoming=type==="ADD_PM_SCHEDULES" ? payload : [payload];
+      (incoming||[]).forEach(item=>{
+        if(!item || item.equipmentId==null || item.equipmentId==="") return;
+        if(type==="ADD_PM_SCHEDULES" && (item.taskId==null || item.taskId==="")) return;
+        const key=pmAssignmentKey(item);
+        if(keys.has(key)) return;
+        const id=item.id && !ids.has(String(item.id)) ? item.id : genId("SCH");
+        pmSchedules.push(stampLocation({...item,id},repaired));
+        keys.add(key); ids.add(String(id));
+      });
+      return {...repaired,pmSchedules};
+    }
+    case "UPDATE_PM_SCHEDULE": {
+      const repaired=repairPMScheduleIds(state);
+      const rows=repaired.pmSchedules||[];
+      if(rows.some(row=>String(row.id)!==String(payload.id) && pmAssignmentKey(row)===pmAssignmentKey(payload))) return repaired;
+      return {...repaired,pmSchedules:rows.map(row=>String(row.id)===String(payload.id)?payload:row)};
+    }
+    case "DELETE_PM_SCHEDULE": {
+      const repaired=repairPMScheduleIds(state);
+      const rows=repaired.pmSchedules||[];
+      const index=rows.findIndex(row=>String(row.id)===String(payload));
+      return index<0 ? repaired : {...repaired,pmSchedules:rows.filter((_,i)=>i!==index)};
+    }
     case "ADD_PM_TASK":       return { ...state, pmTasks: [...(state.pmTasks||[]), payload] };
     case "UPDATE_PM_TASK":    return { ...state, pmTasks: (state.pmTasks||[]).map(t=>t.id===payload.id?payload:t) };
     case "DELETE_PM_TASK":    return { ...state, pmTasks: (state.pmTasks||[]).filter(t=>t.id!==payload) };
@@ -1735,7 +1812,7 @@ function reducer(state, { type, payload }) {
   }
 }
 
-const genId = p => ["PT","IS"].includes(p) ? `${p}-${crypto.randomUUID()}` : `${p}-${String(Date.now()).slice(-5)}`;
+const genId = p => ["PT","IS","SCH","PMT"].includes(p) ? `${p}-${crypto.randomUUID()}` : `${p}-${String(Date.now()).slice(-5)}`;
 const today = () => new Date().toISOString().split("T")[0];
 const isValidISODate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0,10) === String(value);
 const formatDateMMDDYYYY = (value = today()) => {
@@ -6871,7 +6948,7 @@ function EquipmentPMSchedule({state,dispatch,readOnly=false}) {
   </Card>;
 }
 
-function PM({ state, dispatch }) {
+function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySave }) {
   const [modal, setModal]         = useState(null); /* null | "edit" | "schedule" | "manualTrigger" */
   const [form, setForm]           = useState({});
   const blankPMScheduleForm = () => ({ equipmentId:"", equipmentIds:[], taskId:"", taskIds:[], task:"", triggerType:"time", timeInterval:"", timeUnit:"months", usageInterval:"", usageType:"hours", lastDoneDate:today(), lastDoneUsage:"" });
@@ -7108,15 +7185,15 @@ function PM({ state, dispatch }) {
     const isEditingSchedule = !!schForm.id;
     const equipmentIds = isEditingSchedule
       ? [schForm.equipmentId].filter(Boolean)
-      : ((schForm.equipmentIds || []).length ? schForm.equipmentIds : [schForm.equipmentId].filter(Boolean));
+      : [...new Set(((schForm.equipmentIds || []).length ? schForm.equipmentIds : [schForm.equipmentId]).filter(id=>id!=null&&id!=="").map(String))];
     const taskIds = isEditingSchedule
       ? [schForm.taskId].filter(Boolean)
-      : ((schForm.taskIds || []).length ? schForm.taskIds : [schForm.taskId].filter(Boolean));
+      : [...new Set(((schForm.taskIds || []).length ? schForm.taskIds : [schForm.taskId]).filter(id=>id!=null&&id!=="").map(String))];
     if(!equipmentIds.length) return alert("Select at least one equipment item.");
     if(!taskIds.length) return alert("Pick at least one named PM task first. The trigger is controlled by each task.");
 
     const makePayload = (equipmentId, taskId, existingId=null) => {
-      const selectedTask = pmTasks.find(t=>t.id===taskId);
+      const selectedTask = pmTasks.find(t=>String(t.id)===String(taskId));
       if(!selectedTask) return null;
       const trig = getTaskTriggerSettings(selectedTask);
       const schedulePayload = { ...schForm, equipmentId, taskId, equipmentIds:undefined, taskIds:undefined, task:selectedTask.name, ...trig };
@@ -7142,21 +7219,26 @@ function PM({ state, dispatch }) {
     if(isEditingSchedule) {
       const payload = makePayload(equipmentIds[0], taskIds[0], schForm.id);
       if(!payload) return alert("Pick a valid PM task.");
+      if(schedules.some(row=>String(row.id)!==String(payload.id) && pmAssignmentKey(row)===pmAssignmentKey(payload))) return alert("This PM task is already assigned to that equipment. Choose a different equipment/task combination.");
       dispatch({type:"UPDATE_PM_SCHEDULE", payload});
     } else {
+      const assignments=[];
+      const keys=new Set(schedules.map(pmAssignmentKey));
       let added = 0;
       let skipped = 0;
       equipmentIds.forEach(equipmentId => {
         taskIds.forEach(taskId => {
           const payload = makePayload(equipmentId, taskId);
           if(!payload) return;
-          const exists = schedules.some(s => String(s.equipmentId) === String(equipmentId) && String(s.taskId) === String(taskId));
+          const exists = keys.has(pmAssignmentKey(payload));
           if(exists) { skipped += 1; return; }
-          dispatch({type:"ADD_PM_SCHEDULE", payload});
+          assignments.push(payload);
+          keys.add(pmAssignmentKey(payload));
           added += 1;
         });
       });
       if(!added) { alert("Those PM task assignments already exist."); return; }
+      dispatch({type:"ADD_PM_SCHEDULES",payload:assignments});
       if(skipped) alert(`${added} PM assignment${added===1?"":"s"} added. ${skipped} duplicate${skipped===1?"":"s"} skipped.`);
     }
     setModal(null);
@@ -7278,7 +7360,7 @@ function PM({ state, dispatch }) {
     alert(`Service work order ${woId} created.`);
   };
 
-  const delSchedule = id => { if(confirm("Delete this maintenance schedule?")) dispatch({type:"DELETE_PM_SCHEDULE",payload:id}); };
+  const delSchedule = id => { if(confirm("Remove this one PM task assignment from its equipment? Other assignments and the task library will remain.")) dispatch({type:"DELETE_PM_SCHEDULE",payload:id}); };
 
 
   const getAssignedPMRows = () => schedules.map(s=>{
@@ -7458,6 +7540,9 @@ function PM({ state, dispatch }) {
 
   return (
     <div>
+      {syncStatus==="saving" && <div role="status" style={{padding:12,marginBottom:12,background:T.amberLt,borderRadius:8,fontSize:13}}>Saving changes… Wait for Saved before refreshing or closing this page.</div>}
+      {syncStatus==="error" && <div role="alert" style={{padding:12,marginBottom:12,background:T.redLt,borderRadius:8,fontSize:13}}><b>Changes have not been saved to your account.</b> Keep this page open and retry. {lastSaveError?.message&&<div style={{marginTop:6,overflowWrap:"anywhere"}}>{lastSaveError.message}</div>}{onRetrySave&&<Btn small onClick={onRetrySave} style={{marginTop:8}}>Retry Save</Btn>}</div>}
+      {syncStatus==="saved" && <div role="status" style={{padding:10,marginBottom:12,color:T.green,fontSize:13}}>✓ Saved to your account.</div>}
       <ManualPMWarning state={state}/>
       {/* Auto-trigger banner */}
       {triggered.length>0 && (
@@ -10811,6 +10896,7 @@ export default function App() {
   const [ownerRecovery, setOwnerRecovery] = useState(null);
   const [cloudWriteBlocked, setCloudWriteBlocked] = useState(false);
   const [lastSaveError, setLastSaveError] = useState(null);
+  const [cloudSaveRetry, setCloudSaveRetry] = useState(0);
   const [systemThemeTick, setSystemThemeTick] = useState(0);
 
   // Cloud saves can be large (the current workspace is several MB). Keep exactly
@@ -11007,6 +11093,13 @@ export default function App() {
     return () => { cancelled = true; };
   }, [activeSession?.user?.id]);
 
+  useEffect(()=>{
+    if(syncStatus!=="saving" && syncStatus!=="error") return;
+    const warnBeforeLeaving=event=>{event.preventDefault();event.returnValue="";};
+    window.addEventListener("beforeunload",warnBeforeLeaving);
+    return ()=>window.removeEventListener("beforeunload",warnBeforeLeaving);
+  },[syncStatus]);
+
   /* Save state to Supabase: debounced + single-flight queue.
      Never send overlapping multi-MB workspace writes. If state changes while a save
      is running, keep only the newest snapshot and save it after the current request. */
@@ -11100,9 +11193,8 @@ export default function App() {
               setAuthInfoMsg("🛡️ MaintForge blocked this destructive cloud save. Your existing Supabase workspace was NOT overwritten. Future legitimate saves remain enabled.");
               alert("MaintForge Data Guard blocked this destructive cloud overwrite. The existing cloud workspace was preserved. Legitimate future saves are still allowed.");
             }
-            // Do not hammer Supabase after a timeout/error. The newest state remains
-            // protected in localStorage and the next user change will schedule a retry.
-            queuedCloudSaveRef.current = null;
+            // Stop this attempt, but retain any newer snapshot queued during the
+            // request. A failed older write must not discard a later deletion.
             break;
           }
 
@@ -11116,9 +11208,12 @@ export default function App() {
           }
 
           setLastSaveError(null);
+          setSyncStatus(queuedCloudSaveRef.current ? "saving" : "saved");
           try {
-            localStorage.setItem("maintforgeState", JSON.stringify(ensureCurrentOrganizationAdmin(cloudState, pendingUser)));
-            localStorage.setItem("maintforgeState:lastUserId", pendingUser.id);
+            if(!queuedCloudSaveRef.current) {
+              localStorage.setItem("maintforgeState", JSON.stringify(ensureCurrentOrganizationAdmin(cloudState, pendingUser)));
+              localStorage.setItem("maintforgeState:lastUserId", pendingUser.id);
+            }
           } catch(e) {}
         }
 
@@ -11133,7 +11228,6 @@ export default function App() {
         console.error("Save exception:", e);
         setLastSaveError({ message:e?.message || String(e), details:e?.details || "", hint:e?.hint || "", code:e?.code || "" });
         setSyncStatus("error");
-        queuedCloudSaveRef.current = null;
       } finally {
         cloudSaveInFlightRef.current = false;
         // A state change can land in the tiny window after the while-loop exits but
@@ -11160,7 +11254,7 @@ export default function App() {
         cloudSaveTimerRef.current = null;
       }
     };
-  }, [state, activeSession?.user?.id, dataLoaded, ownerRecovery?.locked]);
+  }, [state, activeSession?.user?.id, dataLoaded, ownerRecovery?.locked, cloudSaveRetry]);
 
 
   /* Stable scheduling model: due PM and Inspection schedules are informational only.
@@ -11439,7 +11533,7 @@ export default function App() {
     inspections:      <Inspections      state={visibleState} dispatch={dispatch} />,
     equipment:        <Equipment        state={visibleState} dispatch={dispatch} onCreateAttachmentWO={(request)=>{ setPendingWORequest(request); setTab("workorders"); }} />,
     parts:            <Parts            state={visibleState} dispatch={dispatch} />,
-    pm:               <PM               state={visibleState} dispatch={dispatch} />,
+    pm:               <PM               state={visibleState} dispatch={dispatch} syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={()=>setCloudSaveRetry(value=>value+1)} />,
     usage:            <UsageTracking    state={visibleState} dispatch={dispatch} />,
     fuel:             <FuelTracking     state={visibleState} dispatch={dispatch} />,
     spending:         <Spending         state={visibleState} />,
