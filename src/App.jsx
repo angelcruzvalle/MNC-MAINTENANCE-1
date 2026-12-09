@@ -6602,9 +6602,7 @@ function Inspections({ state, dispatch }) {
     const makePayload = (equipmentId, taskId, existingId=null) => {
       const selected = taskById(taskId);
       const inherited = intervalFromInspectionTask(selected);
-      const calculatedNextDue = scheduleForm.lastInspectionDate
-        ? nextDateFrom(scheduleForm.lastInspectionDate, inherited.timeInterval, inherited.timeUnit)
-        : (scheduleForm.nextDueDate || today());
+      const calculatedNextDue = scheduleForm.nextDueDate || (scheduleForm.lastInspectionDate ? nextDateFrom(scheduleForm.lastInspectionDate, inherited.timeInterval, inherited.timeUnit) : today());
       return {
         ...scheduleForm,
         equipmentId,
@@ -6993,7 +6991,7 @@ function Inspections({ state, dispatch }) {
             <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(180px, 1fr))", gap:10 }}>
               <Field label="Frequency From Task"><input style={{...inp, background:T.grayLt}} readOnly value={taskById(scheduleForm.taskId)?.frequency || "Choose task first"} /></Field>
               <Field label="Last Inspection Date"><input style={inp} type="date" value={scheduleForm.lastInspectionDate || ""} onChange={e=>setScheduleLastInspectionDate(e.target.value)} /></Field>
-              <Field label="Next Inspection Date"><input style={inp} type="date" value={scheduleForm.nextDueDate || ""} onChange={e=>setScheduleForm(f=>({...f,nextDueDate:e.target.value,lastInspectionDate:e.target.value ? f.lastInspectionDate : f.lastInspectionDate}))} /></Field>
+              <Field label="Next Inspection Date"><input style={inp} type="date" value={scheduleForm.nextDueDate || ""} onChange={e=>setScheduleForm(f=>({...f,nextDueDate:e.target.value,lastInspectionDate:f.lastInspectionDate}))} /></Field>
             </div>
             <div style={{ marginTop:-4, color:T.muted, fontSize:12 }}>
               Enter the last inspection date to auto-generate the next inspection date from the task frequency, or enter the next inspection date manually.
@@ -11310,9 +11308,22 @@ export default function App() {
     if (state.inviteConnectionError) { setSyncStatus("idle"); return; }
 
     try {
+      const pendingKey = `maintforgePending:${activeUser.id}`;
+      const prior = localStorage.getItem(pendingKey);
+      if(prior && !queuedCloudSaveRef.current && !cloudSaveInFlightRef.current) {
+        const recovery = JSON.parse(prior);
+        if(recovery.state && JSON.stringify(recovery.state)!==JSON.stringify(normalizeMaintForgeSingleSite(state))) {
+          if(window.confirm("An unconfirmed local save was found. Download it as a recovery backup before continuing with the cloud workspace?")) {
+            const url=URL.createObjectURL(new Blob([JSON.stringify(recovery.state,null,2)],{type:"application/json"}));
+            const a=document.createElement("a"); a.href=url; a.download="MaintForge-unsynced-recovery.json"; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+          }
+          localStorage.setItem(`maintforgeRecovery:${activeUser.id}`,prior);
+        }
+      }
       const localState = normalizeMaintForgeSingleSite(state);
       localStorage.setItem("maintforgeState", JSON.stringify(localState));
       localStorage.setItem("maintforgeState:lastUserId", activeUser.id);
+      localStorage.setItem(`maintforgePending:${activeUser.id}`, JSON.stringify({savedAt:new Date().toISOString(),state:localState}));
     } catch(e) { console.error("Local safety save failed:", e); }
 
     // Always replace the queued snapshot with the newest state. This prevents a burst
@@ -11326,13 +11337,17 @@ export default function App() {
     setSyncStatus("saving");
     if(cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
 
+    let failed = false;
+    let attempted = null;
     const flushCloudSaveQueue = async () => {
+      failed = false;
       if(cloudSaveInFlightRef.current) return;
       cloudSaveInFlightRef.current = true;
 
       try {
         while(queuedCloudSaveRef.current) {
           const pending = queuedCloudSaveRef.current;
+          attempted = pending;
           queuedCloudSaveRef.current = null;
           const pendingState = pending.stateSnapshot;
           const pendingUser = pending.activeUserSnapshot;
@@ -11394,6 +11409,8 @@ export default function App() {
               setAuthInfoMsg("🛡️ MaintForge blocked this destructive cloud save. Your existing Supabase workspace was NOT overwritten. Future legitimate saves remain enabled.");
               alert("MaintForge Data Guard blocked this destructive cloud overwrite. The existing cloud workspace was preserved. Legitimate future saves are still allowed.");
             }
+            failed = true;
+            if (!queuedCloudSaveRef.current) queuedCloudSaveRef.current = pending;
             // Stop this attempt, but retain any newer snapshot queued during the
             // request. A failed older write must not discard a later deletion.
             break;
@@ -11414,6 +11431,7 @@ export default function App() {
             if(!queuedCloudSaveRef.current) {
               localStorage.setItem("maintforgeState", JSON.stringify(ensureCurrentOrganizationAdmin(cloudState, pendingUser)));
               localStorage.setItem("maintforgeState:lastUserId", pendingUser.id);
+              localStorage.removeItem(`maintforgePending:${pendingUser.id}`);
             }
           } catch(e) {}
         }
@@ -11426,6 +11444,8 @@ export default function App() {
           }, 2000);
         }
       } catch(e) {
+        failed = true;
+        if (!queuedCloudSaveRef.current && attempted) queuedCloudSaveRef.current = attempted;
         console.error("Save exception:", e);
         setLastSaveError({ message:e?.message || String(e), details:e?.details || "", hint:e?.hint || "", code:e?.code || "" });
         setSyncStatus("error");
@@ -11433,7 +11453,7 @@ export default function App() {
         cloudSaveInFlightRef.current = false;
         // A state change can land in the tiny window after the while-loop exits but
         // before the in-flight flag clears. Schedule that newest snapshot once.
-        if(queuedCloudSaveRef.current) {
+        if(queuedCloudSaveRef.current && !failed) {
           if(cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
           cloudSaveTimerRef.current = setTimeout(flushCloudSaveQueue, 250);
         }
@@ -11446,10 +11466,18 @@ export default function App() {
     const mobileSaveDelay = typeof window !== "undefined" && (
       window.matchMedia?.("(max-width: 760px)")?.matches ||
       /iPhone|iPad|iPod|Android/i.test(navigator?.userAgent || "")
-    ) ? 6500 : 2000;
+    ) ? 500 : 750;
     cloudSaveTimerRef.current = setTimeout(flushCloudSaveQueue, mobileSaveDelay);
+    const resumeSave = () => { if (queuedCloudSaveRef.current && navigator.onLine !== false) { if(cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current); void flushCloudSaveQueue(); } };
+    const visibilitySave = () => { resumeSave(); };
+    window.addEventListener("online", resumeSave);
+    window.addEventListener("pagehide", resumeSave);
+    document.addEventListener("visibilitychange", visibilitySave);
 
     return () => {
+      window.removeEventListener("online", resumeSave);
+      window.removeEventListener("pagehide", resumeSave);
+      document.removeEventListener("visibilitychange", visibilitySave);
       if(cloudSaveTimerRef.current) {
         clearTimeout(cloudSaveTimerRef.current);
         cloudSaveTimerRef.current = null;
@@ -12623,14 +12651,14 @@ export default function App() {
           <button className="mf-help-button" onClick={()=>setShowHelp(true)} title="Help & Glossary" style={{ padding:"6px 10px", border:`1px solid ${T.border}`, borderRadius:7, background:`linear-gradient(135deg, ${T.card}, ${T.grayLt})`, color:T.text, cursor:"pointer", fontSize:13, fontWeight:700 }}>? Help</button>
           {/* Sync status indicator */}
           {syncStatus !== "idle" && (
-            <span className="mf-sync-status" role={syncStatus==="error"?"button":undefined} tabIndex={syncStatus==="error"?0:undefined} onClick={()=>{ if(syncStatus==="error" && lastSaveError) alert(`Cloud save failed\n\n${lastSaveError.message}${lastSaveError.details?`\n\nDetails: ${lastSaveError.details}`:""}${lastSaveError.hint?`\n\nHint: ${lastSaveError.hint}`:""}${lastSaveError.code?`\n\nCode: ${lastSaveError.code}`:""}`); }} style={{
+            <span className="mf-sync-status" role={syncStatus==="error"?"button":undefined} tabIndex={syncStatus==="error"?0:undefined} onClick={()=>{ if(syncStatus==="error" && lastSaveError) { if(window.confirm(`Retry cloud save now?\n\nCloud save failed\n\n${lastSaveError.message}${lastSaveError.details?`\n\nDetails: ${lastSaveError.details}`:""}${lastSaveError.hint?`\n\nHint: ${lastSaveError.hint}`:""}${lastSaveError.code?`\n\nCode: ${lastSaveError.code}`:""}`)) setCloudSaveRetry(value=>value+1); } }} style={{
               fontFamily:T.sans, fontSize:11, fontWeight:600,
               padding:"3px 9px", borderRadius:10,
               background: syncStatus==="saving"?"#fef3c7":syncStatus==="saved"?"#d1fae5":"#fee2e2",
               color:     syncStatus==="saving"?"#92400e":syncStatus==="saved"?"#065f46":"#991b1b",
               border: `1px solid ${syncStatus==="saving"?"#fbbf24":syncStatus==="saved"?"#10b981":"#ef4444"}`,
             }}>
-              {syncStatus==="saving"?"⟳ Saving...":syncStatus==="saved"?"✓ Saved":"⚠ Save failed — tap"}
+              {syncStatus==="saving"?"⟳ Saving...":syncStatus==="saved"?"✓ Saved":"⚠ Save failed — retry"}
             </span>
           )}
           {/* Notification bell */}
