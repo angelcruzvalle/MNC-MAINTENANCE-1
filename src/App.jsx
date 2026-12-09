@@ -1507,7 +1507,7 @@ function reducer(state, { type, payload }) {
       const willBeCompleted = payload.status === "Completed";
       let parts = state.parts;
       let lubricants = state.lubricants||[];
-      let payloadWithStatus = payload;
+      let payloadWithStatus = payload.status==="Completed" && prevWO?.status!=="Completed" && !payload.completed ? {...payload,completed:today()} : payload;
 
       // Inventory is consumed only when the WO closes/completes.
       // If a completed WO is reopened, restore those parts. If closed again, consume again.
@@ -1783,7 +1783,7 @@ function reducer(state, { type, payload }) {
         pmTasks:(state.pmTasks||[]).map(t=>({...t,parts:remapUsed(t.parts)})),
       };
     }
-    case "DELETE_PART":   return { ...state, parts: state.parts.filter(p => p.id!==payload) };
+    case "DELETE_PART":   return { ...state, parts: state.parts.filter(p => String(p.id)!==String(payload)) };
     case "ADD_LUBRICANT": return { ...state, lubricants:[payload,...(state.lubricants||[])] };
     case "UPDATE_LUBRICANT": return { ...state, lubricants:(state.lubricants||[]).map(l=>l.id===payload.id?payload:l) };
     case "DELETE_LUBRICANT": return { ...state, lubricants:(state.lubricants||[]).filter(l=>l.id!==payload) };
@@ -3111,7 +3111,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
   };
   const setManualChecklistRow=(idx,key,value)=>setForm(f=>{const rows=[...(f.manualChecklist||[])];rows[idx]={...(rows[idx]||{}),[key]:value};return {...f,manualChecklist:rows};});
   const addManualChecklistRow=()=>setForm(f=>({...f,procedureMode:"manual",manualChecklist:[...(f.manualChecklist||[]),{step:"",note:""}]}));
-  const removeManualChecklistRow=(idx)=>setForm(f=>{const rows=[...(f.manualChecklist||[])];rows.splice(idx,1);return {...f,manualChecklist:rows};});
+  const removeManualChecklistRow=(idx)=>setForm(f=>{const rows=[...(f.manualChecklist||[])];rows.splice(idx,1);const done={};rows.forEach((_,i)=>done[i]=!!f.serviceStepCompleted?.[i>=idx?i+1:i]);return {...f,manualChecklist:rows,serviceStepCompleted:done};});
 
 
   /* Equipment picker list */
@@ -3621,7 +3621,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
           <div class="textBlock tall"><div class="fieldLabel">Mechanic Notes / Work Performed</div><div style="margin-top:5px;white-space:pre-wrap">${h(wo.mechanicNotes)||"&nbsp;"}</div></div>
         ${wo.woType==="Service" ? (()=>{
           const steps=Array.isArray(wo.taskProcedureSnapshot?.steps)&&wo.taskProcedureSnapshot.steps.length?wo.taskProcedureSnapshot.steps:(Array.isArray(wo.serviceStepLines)&&wo.serviceStepLines.length?wo.serviceStepLines:String(wo.serviceChecklist||"").split("\n").filter(Boolean));
-          return steps.length?`<div class="textBlock"><div class="fieldLabel">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th style="width:16%">Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td style="font-weight:900;white-space:nowrap">${wo.serviceStepCompleted?.[i]?"[X] Done":"[ ] Pending"}</td><td>${h(step)}</td></tr>`).join("")}</tbody></table></div>`:"";
+          return steps.length?`<div class="textBlock"><div class="fieldLabel">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th style="width:16%">Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td style="font-weight:900;white-space:nowrap">${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}</td></tr>`).join("")}</tbody></table></div>`:"";
         })() : ""}
         </section>` : ""}
         ${inspectionChecklistPrint}
@@ -3930,10 +3930,10 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
             </div>
           ))}
           <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(200px,1fr))",gap:8,marginTop:8}}>
-            <Btn variant="secondary" onClick={()=>{setShowNewFluid(false);setShowLubricantPicker(false);setShowPartAddChoice("inventory");}}>Use Part / Oil from Inventory</Btn>
-            <Btn variant="secondary" onClick={()=>{setShowNewFluid(false);setShowLubricantPicker(false);setShowPartAddChoice("new");}}>Add New Part / Oil</Btn>
+            <Btn variant="secondary" onClick={()=>{setShowNewFluid(false);setShowLubricantPicker(false);setShowPartAddChoice("choose");}}>+ Add Part / Lubricant</Btn>
           </div>
-          {showPartAddChoice&&<div style={{marginTop:10,padding:12,border:`1px solid ${T.border}`,borderRadius:8,background:T.card}}>
+          {showPartAddChoice==="choose"&&<div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}}><Btn variant="secondary" onClick={()=>setShowPartAddChoice("inventory")}>Use from Inventory</Btn><Btn variant="secondary" onClick={()=>setShowPartAddChoice("new")}>Add New Item</Btn><Btn variant="secondary" onClick={()=>setShowPartAddChoice(false)}>Cancel</Btn></div>}
+          {showPartAddChoice&&showPartAddChoice!=="choose"&&<div style={{marginTop:10,padding:12,border:`1px solid ${T.border}`,borderRadius:8,background:T.card}}>
             <Field label={showPartAddChoice==="inventory"?"Use from inventory":"Add new item"}><select aria-label="Choose part or oil" style={sel} value="" onChange={event=>{
               const kind=event.target.value;
               if(!kind)return;
@@ -4173,13 +4173,13 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
         )}
 
 
-        {wo.woType==="Service" && (wo.meterReading||wo.nextServiceDue||wo.serviceChecklist) && (
+        {wo.woType==="Service" && (wo.meterReading||wo.nextServiceDue||wo.serviceChecklist||wo.taskProcedureSnapshot?.steps?.length||wo.serviceStepLines?.length) && (
           <div style={{ background:T.accentLt, borderRadius:6, padding:"10px 12px", border:`1px solid ${T.borderHi}` }}>
             <div style={{ fontFamily:T.sans, fontSize:10, fontWeight:700, color:T.accent, textTransform:"uppercase", letterSpacing:.4, marginBottom:6 }}>Service Block</div>
             <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, fontFamily:T.sans, fontSize:13, color:T.text }}>
               <div><b>Meter / Hours:</b><br />{wo.meterReading||"—"}</div>
               <div><b>Next Service Due:</b><br />{wo.nextServiceDue||"—"}</div>
-              <div style={{ gridColumn:"span 2" }}><b>Service Checklist:</b><br />{wo.serviceChecklist||"—"}</div>
+              <div style={{ gridColumn:"span 2" }}><b>Service Procedures</b>{normalizeStepLines(wo.taskProcedureSnapshot?.steps?.length?wo.taskProcedureSnapshot.steps:wo.serviceStepLines?.length?wo.serviceStepLines:wo.serviceChecklist).map((step,i)=><div key={i} style={{marginTop:5}}>{wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"} — {step}</div>)}</div>
             </div>
           </div>
         )}
@@ -4900,7 +4900,7 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
         <section class="section"><div class="section-title">Work Details</div><div class="textBlock tall"><b>Problem Reported / Work Description</b><br>${h(wo.description || wo.faultDescription)||"&nbsp;"}<br><br><b>Mechanic Notes / Work Performed</b><br>${h(wo.mechanicNotes || wo.workPerformed)||"&nbsp;"}</div></section>
         ${typeLower.includes("service") || typeLower.includes("prevent") ? (() => {
           const steps = Array.isArray(wo.taskProcedureSnapshot?.steps) ? wo.taskProcedureSnapshot.steps : normalizeStepLines(wo.serviceStepLines || wo.serviceChecklist || wo.serviceSteps || "");
-          return steps.length ? `<section class="section"><div class="section-title">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th>Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td>${wo.serviceStepCompleted?.[i]?"[X] Done":"[ ] Pending"}</td><td>${h(step)}</td></tr>`).join("")}</tbody></table></section>` : "";
+          return steps.length ? `<section class="section"><div class="section-title">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th>Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td>${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}</td></tr>`).join("")}</tbody></table></section>` : "";
         })() : ""}
         ${typeLower.includes("inspection") && inspectionRowsForPrint.length ? `<section class="section"><div class="section-title">Inspection Checklist</div><table class="data-table"><thead><tr><th style="width:55%">Step</th><th style="width:15%">Pass / Fail</th><th style="width:30%">Comment</th></tr></thead><tbody>${inspectionRowsForPrint.map((r,i)=>`<tr><td>${i+1}. ${h(r.step)||"&nbsp;"}</td><td><b>${h(r.result)||"—"}</b></td><td>${h(r.comment)||"—"}</td></tr>`).join("")}</tbody></table></section>` : ""}
         <section class="section" data-print-item="Parts and Labor Summary">
@@ -7223,6 +7223,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
   };
 
   const pmTasks  = state.pmTasks    || [];
+  const assignedTaskDetails = r => { const task=pmTasks.find(t=>String(t.id)===String(r.taskId)); const steps=normalizeStepLines(task?.steps); return <details style={{marginTop:6}}><summary style={{cursor:"pointer",color:T.accent,fontWeight:700}}>{r.taskName} — View steps</summary>{steps.length?<ol style={{paddingLeft:20,whiteSpace:"normal"}}>{steps.map((step,i)=><li key={i}>{step}{task?.stepNotes?.[i]&&<div style={{color:T.muted}}>{task.stepNotes[i]}</div>}</li>)}</ol>:<div>No saved steps.</div>}</details>; };
   const maintainableAssets = [
     ...(state.equipment||[]),
     ...(state.equipment||[]).flatMap(parent=>(parent.attachments||[]).map(at=>({...at,name:at.name||at.nomenclature,parentId:parent.id,parentName:parent.name,assetType:"Attachment"})))
@@ -7504,6 +7505,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
 
   const createPMWorkOrderFromSchedule = (sch, manual=false) => {
     if(!sch) return;
+    if((state.workOrders||[]).some(w=>w.woType==="Service"&&w.status!=="Completed"&&[w.scheduleId,...(w.pmScheduleIds||[])].some(id=>String(id)===String(sch.id)))) return alert("An active work order already exists for this PM assignment.");
     const task = pmTasks.find(t=>t.id===sch.taskId) || { id:sch.taskId, name:sch.task, description:"", steps:[], parts:[] };
     createPMWorkOrderFromTask(sch.equipmentId, task, manual, sch);
   };
@@ -7784,7 +7786,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
             {assignedPMEquipmentRows.map(group=><div key={`pm-mobile-${group.equipmentId}`} className="mf-pm-mobile-card">
               <div className="mf-pm-mobile-head"><div><div className="mf-mobile-summary-id">{group.equipmentId}</div><div className="mf-mobile-summary-title">{group.eqName}</div></div><span style={{ borderRadius:999, padding:"4px 9px", fontFamily:T.sans, fontSize:11, fontWeight:800, color:group.status==="Overdue"?T.red:group.status==="Due Soon"?T.amber:T.green, background:group.status==="Overdue"?"#fee2e2":group.status==="Due Soon"?"#fef3c7":"#dcfce7" }}>{group.status}</span></div>
               <div className="mf-pm-mobile-meta"><span><b>Tasks</b> {group.rows.length}</span><span><b>Usage</b> {group.currentHours} hrs • {group.currentMileage} mi</span></div>
-              <div className="mf-pm-mobile-tasks">{group.rows.map(r=><div key={r.id} className="mf-pm-mobile-task"><div><b>{r.taskName}</b><div>{r.triggerText}</div><div>{r.nextDueText}</div></div><div className="mf-pm-mobile-task-actions"><Btn small onClick={()=>createPMWorkOrderFromSchedule(r, true)}>Create WO</Btn><Btn small variant="secondary" onClick={()=>{ setSchForm({...r, equipmentIds:[r.equipmentId].filter(Boolean), taskIds:[r.taskId].filter(Boolean)}); setModal("schedule"); }}>Edit</Btn><Btn small variant="danger" onClick={()=>delSchedule(r.id)}>Delete</Btn></div></div>)}</div>
+              <div className="mf-pm-mobile-tasks">{group.rows.map(r=><div key={r.id} className="mf-pm-mobile-task"><div>{assignedTaskDetails(r)}<div>{r.triggerText}</div><div>{r.nextDueText}</div></div><div className="mf-pm-mobile-task-actions"><Btn small onClick={()=>createPMWorkOrderFromSchedule(r, true)}>Create WO</Btn><Btn small variant="secondary" onClick={()=>{ setSchForm({...r, equipmentIds:[r.equipmentId].filter(Boolean), taskIds:[r.taskId].filter(Boolean)}); setModal("schedule"); }}>Edit</Btn><Btn small variant="danger" onClick={()=>delSchedule(r.id)}>Delete</Btn></div></div>)}</div>
             </div>)}
           </div>
           <div className="mf-pm-assigned-desktop" style={{ overflow:"auto" }}>
@@ -7828,7 +7830,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
                               <tbody>
                                 {group.rows.map(r=>(
                                   <tr key={r.id} style={{ borderBottom:`1px solid ${T.border}` }}>
-                                    <td style={{ padding:"10px", color:T.subtext, minWidth:180 }}><b style={{ color:T.text }}>{r.taskName}</b>{r.taskDescription&&<div style={{ fontSize:11, color:T.muted, marginTop:2 }}>{r.taskDescription}</div>}</td>
+                                    <td style={{ padding:"10px", color:T.subtext, minWidth:180 }}>{assignedTaskDetails(r)}{r.taskDescription&&<div style={{ fontSize:11, color:T.muted, marginTop:2 }}>{r.taskDescription}</div>}</td>
                                     <td style={{ padding:"10px", color:T.subtext, minWidth:180 }}>{r.triggerText}</td>
                                     <td style={{ padding:"10px", fontFamily:T.mono, fontSize:11, color:T.text, minWidth:150 }}>{r.nextDueText}</td>
                                     <td style={{ padding:"10px", whiteSpace:"nowrap" }}><span style={{ borderRadius:999, padding:"3px 9px", fontFamily:T.sans, fontSize:11, fontWeight:800, color:r.status==="Overdue"?T.red:r.status==="Due Soon"?T.amber:T.green, background:r.status==="Overdue"?"#fee2e2":r.status==="Due Soon"?"#fef3c7":"#dcfce7" }}>{r.status}</span></td>
