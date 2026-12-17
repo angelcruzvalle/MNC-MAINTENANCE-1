@@ -1,4 +1,4 @@
-// MaintForge 2026-12-03 — Parts identity, stock receiving and duplicate cleanup; includes the PM fix
+// MaintForge 2026.12.17-R1 | Mobile recovery, PM and reporting
 import { useState, useReducer, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import React from "react";
@@ -686,7 +686,7 @@ function pmAssignmentKey(row={}) {
 
 function fluidQuantityGallons(quantity,unit="gal") {
   const value=Number(quantity);
-  const factors={gal:1,qt:0.25,L:1/3.785411784,drum:55,pail:5};
+  const factors={flOz:1/128,pt:1/8,mL:1/3785.411784,gal:1,qt:0.25,L:1/3.785411784,drum:55,pail:5};
   return Number.isFinite(value)&&value>=0&&factors[unit]!=null ? value*factors[unit] : NaN;
 }
 function fluidPurchaseCostPerGallon(fluid={}) {
@@ -1312,7 +1312,7 @@ function workOrderDate(wo={}) {
 function usageTrackingIsOff(eq={}) {
   const trackRaw = eq?.trackUsage;
   const usageRaw = String(eq?.usageType || eq?.usageMode || "").trim().toLowerCase();
-  return trackRaw === false || trackRaw === 0 || String(trackRaw).trim().toLowerCase() === "false" || usageRaw === "n/a" || usageRaw === "na" || usageRaw === "none" || usageRaw === "off";
+  return trackRaw === false || trackRaw === 0 || String(trackRaw).trim().toLowerCase() === "false" || usageRaw === "n/a" || usageRaw === "na" || usageRaw === "none" || usageRaw === "off" || usageRaw.replace(/[ _-]/g,"")==="nousage";
 }
 
 // Resolve the same current meter baseline used by work-order validation.
@@ -1326,6 +1326,7 @@ function currentWorkOrderUsage(state={}, equipmentId) {
   return {hours:reading([asset?.currentHours,asset?.hours,...logs.map(l=>l.hours)]),mileage:reading([asset?.currentMileage,asset?.mileage,...logs.map(l=>l.mileage)])};
 }
 function refreshOpenWorkOrderUsage(state, wo) {
+  if(wo.usageNA==null && [wo.usageReading,wo.usageType].some(v=>/^n\/?a$/i.test(String(v||"").trim())) && ![wo.usageHours,wo.usageMileage].some(v=>String(v??"").trim())) return {...wo,usageNA:true};
   if(wo.usageNA || /^(completed|closed)$/i.test(String(wo.status||""))) return wo;
   const asset=(state.equipment||[]).flatMap(eq=>[eq,...(eq.attachments||[])]).find(eq=>String(eq.id)===String(wo.equipment));
   if(asset && usageTrackingIsOff(asset)) return wo;
@@ -1491,6 +1492,10 @@ function reducer(state, { type, payload }) {
     case "READ_ALL":      return { ...state, notifications: state.notifications.map(n => ({...n,read:true})) };
     case "ADD_NOTIFICATION": return { ...state, notifications:[makeNotification(payload), ...(state.notifications||[])] };
     case "ADD_WO": {
+      if(payload.woType==="Service" && payload.status!=="Completed" && !payload.historicalImport){
+        const linked=new Set([payload.scheduleId,...(payload.pmScheduleIds||[])].filter(Boolean).map(String));
+        if(linked.size && (state.workOrders||[]).some(w=>w.woType==="Service" && w.status!=="Completed" && [w.scheduleId,...(w.pmScheduleIds||[])].some(id=>id&&linked.has(String(id)))))return state;
+      }
       const shouldConsume = payload.status === "Completed" && !payload.inventoryConsumed && !payload.historicalImport;
       const savedWO = shouldConsume ? { ...payload, inventoryConsumed:true } : payload;
       const equipmentStatus = savedWO.status==="Completed" ? "Fully Operational" : (savedWO.equipmentStatus || null);
@@ -1539,34 +1544,40 @@ function reducer(state, { type, payload }) {
       /* If WO is being completed and is linked to a PM schedule, advance the schedule */
       if(payload.status==="Completed" && prevWO?.status!=="Completed" && (payload.scheduleId || payload.pmScheduleIds?.length)) {
         const completedScheduleIds = Array.from(new Set([...(payload.pmScheduleIds||[]),payload.scheduleId].filter(Boolean).map(String)));
-        const matchedSchedules = (state.pmSchedules||[]).filter(s=>completedScheduleIds.includes(String(s.id)));
+        const matchedSchedules = (state.pmSchedules||[]).filter(s=>String(s.equipmentId)===String(payload.equipment??payload.equipmentId) && completedScheduleIds.includes(String(s.id)));
         if(matchedSchedules.length) {
           const advancedSchedules = new Map();
           for(const sch of matchedSchedules) {
-          const logs = (state.usageLogs||[]).filter(l=>l.equipmentId===sch.equipmentId);
-          const linkedEq = (state.equipment||[]).find(e=>String(e.id)===String(sch.equipmentId)) || {};
+          const completedOn=String(payload.completed||payload.completedDate||localPMDate()).slice(0,10);
+          if(sch.lastDoneDate && sch.lastDoneDate>completedOn) continue;
+          const serviceMeter=kind=>{
+            const value=kind==="mileage"?payload.usageMileage:payload.usageHours;
+            return !payload.usageNA && String(value??"").trim() && Number.isFinite(+value) && +value>=0 ? +value : null;
+          };
+
           const meterType = String(sch.usageType||"hours").toLowerCase();
-          const curU = meterType==="mileage"
-            ? Math.max(0, Number(linkedEq.currentMileage??linkedEq.mileage)||0, Number(payload.usageMileage)||0, ...logs.map(l=>Number(l.mileage)||0))
-            : Math.max(0, Number(linkedEq.currentHours??linkedEq.hours)||0, Number(payload.usageHours)||0, ...logs.map(l=>Number(l.hours)||0));
-          const doneDate = payload.completed||new Date().toISOString().split("T")[0];
-          const sourceTriggers = Array.isArray(sch.triggers) && sch.triggers.length ? sch.triggers : [{type:sch.triggerType==="usage"?(sch.usageType||"hours"):"time",timeInterval:sch.timeInterval,timeUnit:sch.timeUnit||"months",usageInterval:sch.usageInterval,usageMode:"every"}];
+          const curU = serviceMeter(meterType) ?? sch.lastDoneUsage ?? "";
+
+
+          const doneDate = completedOn;
+          const sourceTriggers = Array.isArray(sch.triggers) && sch.triggers.length ? sch.triggers : [{type:sch.triggerType==="usage"?(sch.usageType||"hours"):"time",timeInterval:sch.timeInterval,timeUnit:sch.timeUnit||"months",usageInterval:sch.usageInterval,usageMode:"every",nextDueUsage:sch.nextDueUsage,nextDueDate:sch.nextDueDate}];
           const advancedTriggers = sourceTriggers.map(t=>{
-            if((t.type||"time")==="time") {
-              const d=new Date(doneDate);
+            if(["time","date"].includes(t.type||"time")) {
+              const d=new Date(doneDate+"T12:00:00Z");
               const n=+(t.timeInterval||sch.timeInterval||0);
               const unit=t.timeUnit||sch.timeUnit||"months";
-              if(n){ if(unit==="days")d.setDate(d.getDate()+n); if(unit==="weeks")d.setDate(d.getDate()+n*7); if(unit==="months")d.setMonth(d.getMonth()+n); if(unit==="years")d.setFullYear(d.getFullYear()+n); }
+              if(n){ if(unit==="days")d.setUTCDate(d.getUTCDate()+n); if(unit==="weeks")d.setUTCDate(d.getUTCDate()+n*7); if(unit==="months")d.setUTCMonth(d.getUTCMonth()+n); if(unit==="years")d.setUTCFullYear(d.getUTCFullYear()+n); }
               return {...t,nextDueDate:n?d.toISOString().split("T")[0]:"",nextDueUsage:""};
             }
-            const triggerMeter = t.type === "mileage"
-              ? Math.max(0, Number(linkedEq.currentMileage??linkedEq.mileage)||0, Number(payload.usageMileage)||0, ...logs.map(l=>Number(l.mileage)||0))
-              : t.type === "hours" ? Math.max(0, Number(linkedEq.currentHours??linkedEq.hours)||0, Number(payload.usageHours)||0, ...logs.map(l=>Number(l.hours)||0)) : curU;
+            const triggerMeter=serviceMeter(t.type==="usage"?meterType:t.type);
+            if(triggerMeter===null) return {...t,nextDueUsage:t.nextDueUsage??sch.nextDueUsage};
+
+
             return {...t,nextDueDate:"",nextDueUsage:(t.usageMode==="at" ? +(t.usageInterval||0) : triggerMeter+(+(t.usageInterval||sch.usageInterval||0)))};
           });
           const advancedSch = { ...sch, triggers:advancedTriggers, lastDoneDate:doneDate, lastDoneUsage:curU,
-            nextDueDate: advancedTriggers.find(t=>(t.type||"time")==="time")?.nextDueDate || "",
-            nextDueUsage: advancedTriggers.find(t=>t.type==="hours"||t.type==="mileage")?.nextDueUsage || "",
+            nextDueDate: advancedTriggers.find(t=>["time","date"].includes(t.type||"time"))?.nextDueDate || "",
+            nextDueUsage: advancedTriggers.find(t=>t.type==="hours"||t.type==="mileage"||t.type==="usage")?.nextDueUsage || "",
           };
           advancedSchedules.set(String(sch.id),advancedSch);
           }
@@ -1651,6 +1662,17 @@ function reducer(state, { type, payload }) {
     case "ADD_EQ":        return { ...state, equipment: [payload,...state.equipment] };
     case "SET_PM_SCHEDULE_OVERRIDES":
       return {...state,equipment:(state.equipment||[]).map(eq=>String(eq.id)===String(payload.id)?{...eq,pmScheduleOverrides:{...payload.overrides}}:eq)};
+    case "APPLY_WO_METER": {
+      const {assetId,parentId,hours,mileage}=payload;
+      const apply=asset=>{
+        if(String(asset.id)!==String(assetId))return asset;
+        const h=Math.max(+asset.currentHours||0,+asset.hours||0,hours);
+        const m=Math.max(+asset.currentMileage||0,+asset.mileage||0,mileage);
+        return {...asset,currentHours:h,hours:h,currentMileage:m,mileage:m};
+      };
+      return {...state,equipment:state.equipment.map(eq=>parentId==null?apply(eq):
+        String(eq.id)===String(parentId)?{...eq,attachments:(eq.attachments||[]).map(apply)}:eq)};
+    }
     case "UPDATE_EQ": {
       const originalId = payload._originalId || payload.id;
       const cleanPayload = { ...payload };
@@ -1735,7 +1757,7 @@ function reducer(state, { type, payload }) {
       }
       if(type==="SAVE_WO_WITH_PARTS") {
         if(!["ADD_WO","UPDATE_WO"].includes(payload.workOrderAction?.type))return state;
-        return reducer(next,payload.workOrderAction);
+        const saved=reducer(next,payload.workOrderAction);return saved===next?state:saved;
       }
       return next;
     }
@@ -1748,6 +1770,7 @@ function reducer(state, { type, payload }) {
     case "ADD_PART": {
       const sku=String(payload.partNumber||"").trim().toLowerCase();
       if(sku && (state.parts||[]).some(p=>String(p.partNumber||"").trim().toLowerCase()===sku)) return state;
+      if(!sku && (state.parts||[]).some(p=>samePartIdentity(p,payload)))return state;
       return { ...state, parts: [payload,...state.parts] };
     }
     case "UPDATE_PART": {
@@ -1757,6 +1780,7 @@ function reducer(state, { type, payload }) {
       const sku=String(updated.partNumber||"").trim().toLowerCase();
       const previousSku=String(existing.partNumber||"").trim().toLowerCase();
       // Existing duplicate SKUs must not block unrelated edits, including alert preferences.
+      if(!sku && !samePartIdentity(existing,updated) && state.parts.some(p=>String(p.id)!==String(updated.id)&&samePartIdentity(p,updated)))return state;
       if(sku !== previousSku && sku && (state.parts||[]).some(p=>String(p.id)!==String(payload.id) && String(p.partNumber||"").trim().toLowerCase()===sku)) return state;
       return { ...state, parts: state.parts.map(p => String(p.id)===String(payload.id) ? updated : p) };
     }
@@ -2764,8 +2788,8 @@ function mfScheduleDue(schedule, state, asOf=today(), strictlyOverdue=false) {
     if(type==="hours" || type==="mileage" || type==="usage") {
       const due=Number(t.nextDueUsage ?? schedule.nextDueUsage);
       if(!Number.isFinite(due) || due<=0) return false;
-      const key=type==="mileage"?"mileage":"hours";
-      const raw=type==="mileage"?(asset.currentMileage??asset.mileage):(asset.currentHours??asset.hours);
+      const key=(type==="usage"?(t.usageType||schedule.usageType):type)==="mileage"?"mileage":"hours";
+      const raw=key==="mileage"?(asset.currentMileage??asset.mileage):(asset.currentHours??asset.hours);
       const readings=[Number(raw)||0, ...logs.map(l=>Number(l[key])||0)];
       return Math.max(...readings) >= due; // Meter-based due threshold is inclusive.
     }
@@ -2777,14 +2801,14 @@ function mfScheduleDue(schedule, state, asOf=today(), strictlyOverdue=false) {
 // Multi-trigger assignments are intentionally excluded: an ambiguous trigger cannot be safely merged.
 function mfPMOccurrenceKey(schedule) {
   const triggers=Array.isArray(schedule.triggers)&&schedule.triggers.length ? schedule.triggers : [schedule];
-  if(triggers.length!==1) return null;
+  if(!String(schedule.equipmentId??"").trim()||triggers.length!==1) return null;
   const t=triggers[0];
   const kind=String(t.type||t.triggerType||schedule.triggerType||"time").toLowerCase();
   if(kind==="time"||kind==="date") {
     const due=String(t.nextDueDate||schedule.nextDueDate||"").slice(0,10);
     return /^\d{4}-\d{2}-\d{2}$/.test(due) ? `${schedule.equipmentId}|date|${due}` : null;
   }
-  const mode=kind==="usage"?String(schedule.usageType||"hours").toLowerCase():kind;
+  const mode=kind==="usage"?String(t.usageType||schedule.usageType||"hours").toLowerCase():kind;
   if(mode!=="hours"&&mode!=="mileage") return null;
   const due=Number(t.nextDueUsage??schedule.nextDueUsage);
   return Number.isFinite(due)&&due>0 ? `${schedule.equipmentId}|${mode}|${due}` : null;
@@ -2862,7 +2886,7 @@ function Dashboard({ state, dispatch, setTab, onSettings }) {
   };
   return <div style={{maxWidth:1180,margin:"0 auto",paddingBottom:30}}>
     <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end",gap:12,marginBottom:18,flexWrap:"wrap"}}>
-      <div><h1 style={{margin:0,fontSize:25,letterSpacing:-.5,color:T.text}}>Dashboard</h1><div style={{fontSize:12,color:T.muted,marginTop:4}}>What needs attention and what you use most.</div></div>
+      <div><div style={{fontSize:12,color:T.muted,marginTop:4}}>What needs attention and what you use most.</div></div>
       {onSettings && <Btn variant="secondary" small onClick={onSettings}>Settings</Btn>}
     </div>
 
@@ -2879,7 +2903,7 @@ function Dashboard({ state, dispatch, setTab, onSettings }) {
     <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:14,marginBottom:14}}>
       <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,marginBottom:12}}><div><div style={{fontSize:15,fontWeight:900}}>Fuel Tanks</div><div style={{fontSize:11,color:T.muted,marginTop:2}}>Current fuel levels</div></div><button onClick={()=>go("fuel")} style={{border:0,background:"none",color:T.accent,fontSize:11,fontWeight:800,cursor:"pointer"}}>Fuel Tracking</button></div>
-        {!fuelContainers.length ? <div style={{padding:"18px 0",fontSize:12,color:T.muted}}>No fuel tanks have been created.</div> : <div style={{display:"grid",gap:9}}>{fuelContainers.map(c=>{ const r=latestFuelReading(state,c.id); const gallons=+(r?.gallons||0); const pct=r?fuelPercent(c,gallons):0; const levelColor=pct<=25?T.red:pct<75?T.amber:T.green; return <button key={c.id} onClick={()=>go("fuel")} style={{width:"100%",textAlign:"left",border:`1px solid ${levelColor}33`,borderRadius:10,background:T.card,padding:"10px 12px",cursor:"pointer"}}><div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"baseline"}}><div style={{fontSize:12,fontWeight:900,color:T.text}}>{c.name || c.fuelType || "Fuel Tank"}</div><div style={{fontSize:12,fontWeight:900,color:levelColor}}>{r?pct.toFixed(0)+"%":"No reading"}</div></div><div style={{display:"flex",justifyContent:"space-between",gap:10,marginTop:5,fontSize:11,color:T.subtext}}><span>{c.fuelType || "Fuel"}</span><span style={{fontWeight:800}}>{r?Math.round(gallons).toLocaleString()+" gal":"—"}{+c.capacity?` / ${(+c.capacity).toLocaleString()} gal`:""}</span></div><div style={{height:5,borderRadius:999,background:T.grayLt,overflow:"hidden",marginTop:8}}><div style={{height:"100%",width:`${Math.max(0,Math.min(100,pct))}%`,background:levelColor,borderRadius:999}} /></div></button>})}</div>}
+        {!fuelContainers.length ? <div style={{padding:"18px 0",fontSize:12,color:T.muted}}>No fuel tanks have been created.</div> : <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,165px),1fr))",gap:10}}>{fuelContainers.map(c=>{ const r=latestFuelReading(state,c.id); const gallons=+(r?.gallons||0); const pct=r?fuelPercent(c,gallons):0; const levelColor=!r?T.muted:pct<=25?T.red:pct<75?T.amber:T.green; return <button key={c.id} onClick={()=>go("fuel")} style={{width:"100%",textAlign:"left",border:`1px solid ${levelColor}33`,borderTop:`3px solid ${levelColor}`,borderRadius:12,background:levelColor+"0d",padding:"15px 16px",cursor:"pointer"}}><div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"baseline"}}><div style={{fontSize:12,fontWeight:900,color:T.text}}>{c.name || c.fuelType || "Fuel Tank"}</div><div style={{fontSize:r?26:12,fontWeight:900,color:levelColor}}>{r?pct.toFixed(0)+"%":"No reading"}</div></div><div style={{display:"flex",justifyContent:"space-between",gap:10,marginTop:5,fontSize:11,color:T.subtext}}><span>{c.fuelType || "Fuel"}</span><span style={{fontWeight:800}}>{r?Math.round(gallons).toLocaleString()+" gal":"—"}{+c.capacity?` / ${(+c.capacity).toLocaleString()} gal`:""}</span></div><div style={{height:5,borderRadius:999,background:T.grayLt,overflow:"hidden",marginTop:8}}><div style={{height:"100%",width:`${Math.max(0,Math.min(100,pct))}%`,background:levelColor,borderRadius:999}} /></div></button>})}</div>}
       </div>
       <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10,marginBottom:14,flexWrap:"wrap"}}><div><div style={{fontSize:15,fontWeight:900}}>Spending Snapshot</div><div style={{fontSize:11,color:T.muted,marginTop:2}}>Maintenance spending at a glance</div></div><div style={{display:"flex",gap:4,background:T.grayLt,padding:3,borderRadius:9}}>{[["month","Monthly"],["quarter","Quarterly"],["year","Yearly"],["fy","Fiscal Year"]].map(([v,l])=><button key={v} onClick={()=>setSpendPeriod(v)} style={{border:0,borderRadius:7,padding:"6px 8px",background:spendPeriod===v?T.card:"transparent",color:spendPeriod===v?T.accent:T.subtext,fontSize:10,fontWeight:900,cursor:"pointer",boxShadow:spendPeriod===v?"0 1px 2px rgba(0,0,0,.08)":"none"}}>{l}</button>)}</div></div>
@@ -2889,6 +2913,7 @@ function Dashboard({ state, dispatch, setTab, onSettings }) {
       </div>
     </div>
 
+    <PerformanceActivity state={state} compact onExpand={()=>go("performance")}/>
     <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:14}}>
       <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}><div style={{fontSize:15,fontWeight:900}}>Upcoming Maintenance</div><button onClick={()=>go("pm")} style={{border:0,background:"none",color:T.accent,fontSize:11,fontWeight:800,cursor:"pointer"}}>View all</button></div>
@@ -2913,7 +2938,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const l=(state.lubricants||[]).find(x=>String(x.id)===String(lubricantPick.id));
     if(!l)return alert("Select a lubricant or fluid.");
     const gallons=lubricantToGallons(lubricantPick.qty,lubricantPick.unit);
-    if(!Number.isFinite(gallons)||gallons<=0)return alert("Enter a valid quantity in quarts, gallons or liters.");
+    if(!Number.isFinite(gallons)||gallons<=0)return alert("Enter a valid quantity in the selected unit.");
     if(gallons>(+l.onHand||0))return alert(`Only ${(+l.onHand||0).toFixed(2)} gal available.`);
     const qty=+lubricantPick.qty; const cost=gallons*lubricantCostPerGal(l);
     const line={kind:"lubricant",lubricantId:l.id,name:l.name,partNumber:l.grade||"",qty,unit:lubricantPick.unit,unitCost:qty>0?cost/qty:0,gallons,fluidCost:cost,availableGallons:+l.onHand||0};
@@ -3166,7 +3191,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const attachment = item.parentId ? (parentEq?.attachments||[]).find(a=>String(a.id)===String(item.id)) : null;
     const latestUsage = latestUsageForEquipment(item.id);
     const asset = attachment || eq;
-    setForm(f=>({...f, woType:f.woType||"Repair", equipment:item.id, equipmentLabel:item.label, equipmentSub:item.sub, equipmentType:item.type, parentName:item.parentName||item.parentNomenclature||null, parentId:item.parentId||null, equipmentStatus:(parentEq||eq)?.status||"Fully Operational", usageType:asset?.usageType||"hours", usageNA:asset?.trackUsage === false || String(asset?.usageType||"").toLowerCase().replace(/[\s_-]/g, "") === "nousage", usageHours:asset?.trackUsage ? (latestUsage.hours||String(asset.currentHours||"")) : "", usageMileage:asset?.trackUsage ? (latestUsage.mileage||String(asset.currentMileage||"")) : ""}));
+    setForm(f=>({...f, woType:f.woType||"Repair", equipment:item.id, equipmentLabel:item.label, equipmentSub:item.sub, equipmentType:item.type, parentName:item.parentName||item.parentNomenclature||null, parentId:item.parentId||null, equipmentStatus:(parentEq||eq)?.status||"Fully Operational", usageType:asset?.usageType||"hours", usageNA:usageTrackingIsOff(asset) || String(asset?.usageType||"").toLowerCase().replace(/[\s_-]/g, "") === "nousage", usageHours:asset?.trackUsage ? (latestUsage.hours||String(asset.currentHours||"")) : "", usageMileage:asset?.trackUsage ? (latestUsage.mileage||String(asset.currentMileage||"")) : ""}));
     setModal("form");
   };
 
@@ -3175,11 +3200,12 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const item = allPickable.find(i=>String(i.id)===String(initialWORequest.equipment));
     if(!item) { onConsumeWORequest?.(); return; }
     const parentEq = item.parentId ? state.equipment.find(e=>e.id===item.parentId) : null;
+    const requestedAsset=parentEq?(parentEq.attachments||[]).find(a=>String(a.id)===String(item.id)):state.equipment.find(e=>String(e.id)===String(item.id));
     setEqSearch("");
     setForm(applyDefaultMechanic({
       woType:initialWORequest.woType||"Repair", title:buildTitle(initialWORequest.woType||"Repair", ""), status:"Open",
       equipment:item.id, equipmentLabel:item.label, equipmentSub:item.sub, equipmentType:item.type, parentName:item.parentName||item.parentNomenclature||null, parentId:item.parentId||null,
-      equipmentStatus:parentEq?.status||"Fully Operational", priority:state.settings?.defaultPriority || "Medium", created:today(), due:"", tech:"", techId:"", laborHours:0, laborCost:0, partsCost:0, partsUsed:[], outsideServices:[], mechanicNotes:"", faultEnabled:true, faultDescription:"", usageType:(parentEq||state.equipment.find(e=>String(e.id)===String(item.id)))?.usageType||"hours", usageHours:"", usageMileage:"", usageNA:(parentEq||state.equipment.find(e=>String(e.id)===String(item.id)))?.trackUsage===false || String((parentEq||state.equipment.find(e=>String(e.id)===String(item.id)))?.usageType||"").toLowerCase().replace(/[\s_-]/g, "")==="nousage", repairCause:"", correctiveAction:"", serviceChecklist:"", inspectionFindings:"", inspectionStepResults:[]
+      equipmentStatus:parentEq?.status||"Fully Operational", priority:state.settings?.defaultPriority || "Medium", created:today(), due:"", tech:"", techId:"", laborHours:0, laborCost:0, partsCost:0, partsUsed:[], outsideServices:[], mechanicNotes:"", faultEnabled:true, faultDescription:"", usageType:requestedAsset?.usageType||"hours", usageHours:"",usageMileage:"",usageNA:usageTrackingIsOff(requestedAsset), repairCause:"", correctiveAction:"", serviceChecklist:"", inspectionFindings:"", inspectionStepResults:[]
     }));
     setModal("form");
     onConsumeWORequest?.();
@@ -3194,7 +3220,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const attachmentParent = !directEq ? state.equipment.find(e=>(e.attachments||[]).some(a=>String(a.id)===String(wo.equipment))) : null;
     const attachment = attachmentParent ? (attachmentParent.attachments||[]).find(a=>String(a.id)===String(wo.equipment)) : null;
     const eq = attachment || directEq;
-    const hasAnyUsageReading = !!String(wo.usageHours||"").trim() || !!String(wo.usageMileage||"").trim();
+    const hasAnyUsageReading = !!String(wo.usageHours??"").trim() || !!String(wo.usageMileage??"").trim();
     const needsManualUsagePrompt = (wo.woType === "Inspection") && eq && !eq.trackUsage && !hasAnyUsageReading && !wo.usageNA;
     setForm({
       ...wo,
@@ -3285,13 +3311,14 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const selectedAttachment = selectedAttachmentParent ? (selectedAttachmentParent.attachments||[]).find(a=>String(a.id)===String(inputForm.equipment)) : null;
     const selectedAsset = selectedAttachment || selectedEquipment;
     const latestUsage = latestUsageForEquipment(inputForm.equipment);
-    const formWithLatestUsage = applyDefaultMechanic(inputForm.usageNA ? inputForm : {
+    const formWithLatestUsage = applyDefaultMechanic(inputForm.usageNA ? {...inputForm,usageNA:true,usageReading:"N/A",usageHours:"",usageMileage:""} : {
       ...inputForm,
+      usageNA:false,usageReading:/^n\/?a$/i.test(inputForm.usageReading||"")?"":inputForm.usageReading,
       usageHours: String(inputForm.usageHours ?? "").trim() || latestUsage.hours,
       usageMileage: String(inputForm.usageMileage ?? "").trim() || latestUsage.mileage,
     });
-    const hoursEntered = !!String(formWithLatestUsage.usageHours||"").trim();
-    const mileageEntered = !!String(formWithLatestUsage.usageMileage||"").trim();
+    const hoursEntered = !!String(formWithLatestUsage.usageHours??"").trim();
+    const mileageEntered = !!String(formWithLatestUsage.usageMileage??"").trim();
     // A work order may record hours, mileage, or both. Either reading satisfies usage validation.
     const hasUsageReading = formWithLatestUsage.usageNA || hoursEntered || mileageEntered;
     if(!hasUsageReading) return alert("Enter the current usage reading or select N/A.");
@@ -3299,12 +3326,12 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       return alert("This equipment has no usage tracking selected. Enter the current usage for this inspection work order, or select N/A.");
     }
     if((formWithLatestUsage.woType==="Service"||formWithLatestUsage.woType==="Inspection") && formWithLatestUsage.procedureMode==="manual"){
-      const rows=(formWithLatestUsage.manualChecklist||[]).filter(r=>String(r?.step||"").trim());
+      const rows=(formWithLatestUsage.manualChecklist||[]).map((r,index)=>({...r,index})).filter(r=>String(r?.step||"").trim());
       const steps=rows.map(r=>String(r.step).trim());
       const notes=rows.map(r=>String(r.note||"").trim());
       formWithLatestUsage.taskProcedureSnapshot={taskId:"",name:"Manual checklist",steps:[...steps],stepNotes:[...notes],capturedAt:new Date().toISOString(),manual:true};
       if(formWithLatestUsage.woType==="Service"){
-        formWithLatestUsage.serviceStepCompleted=Object.fromEntries(steps.map((_,i)=>[i,!!formWithLatestUsage.serviceStepCompleted?.[i]]));
+        formWithLatestUsage.serviceStepCompleted=Object.fromEntries(steps.map((_,i)=>[i,!!formWithLatestUsage.serviceStepCompleted?.[rows[i].index]]));
         formWithLatestUsage.serviceStepLines=steps;
         formWithLatestUsage.serviceStepNotes=notes;
         formWithLatestUsage.serviceChecklist=steps.join("\n");
@@ -3313,7 +3340,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
         formWithLatestUsage.inspectionSteps=steps.join("\n");
         formWithLatestUsage.steps=steps;
         const oldResults=Array.isArray(formWithLatestUsage.inspectionStepResults)?formWithLatestUsage.inspectionStepResults:[];
-        formWithLatestUsage.inspectionStepResults=steps.map((step,i)=>({id:oldResults[i]?.id||`manual-ins-${Date.now()}-${i}`,step,result:oldResults[i]?.result||"",comment:oldResults[i]?.comment||""}));
+        formWithLatestUsage.inspectionStepResults=steps.map((step,i)=>({id:oldResults[rows[i].index]?.id||`manual-ins-${Date.now()}-${i}`,step,result:oldResults[rows[i].index]?.result||"",comment:oldResults[rows[i].index]?.comment||""}));
       }
     }
     const prevWO = isEdit ? state.workOrders.find(w=>w.id===formWithLatestUsage.id) : null;
@@ -3370,6 +3397,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const outsideServicesSubtotal = outsideServicesTotal(outsideServices);
     const normalizedCreatedDate = String(formWithLatestUsage.created || formWithLatestUsage.date || today()).slice(0,10);
     const normalizedDueDate = formWithLatestUsage.due ? String(formWithLatestUsage.due).slice(0,10) : "";
+    let savedId=formWithLatestUsage.id, readingDate=normalizedCreatedDate;
     if(isEdit) {
       let payload = {...formWithLatestUsage, created:normalizedCreatedDate, due:normalizedDueDate, woType:formWithLatestUsage.woType||"Repair", title:formWithLatestUsage.faultDescription||formWithLatestUsage.woType||"Work Order", faultEnabled:true, outsideServices, partsCost:partsTotal, outsideServicesCost:outsideServicesSubtotal};
       const isClosingNow = prevWO && prevWO.status !== "Completed" && payload.status === "Completed";
@@ -3378,16 +3406,18 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
         const completedDate = askCompletedDate(payload.completed || payload.completedDate || today());
         if(!completedDate) return;
         payload = { ...payload, completed:completedDate, completedDate:completedDate, equipmentStatus:"Fully Operational" };
+        readingDate=completedDate;
       }
       saveWithParts({type:"UPDATE_WO", payload});
       if(isClosingNow) {
-        setTimeout(() => {
+
           if(confirm(`Work order ${payload.id || payload.woNumber || ""} was completed. Print it now?`)) printWO(payload);
-        }, 0);
+
       }
     } else {
       const nextType = formWithLatestUsage.woType || "Repair";
       const nextId = genWOId(formWithLatestUsage.equipment, nextType);
+      savedId=nextId;
       saveWithParts({type:"ADD_WO", payload:{...formWithLatestUsage, created:normalizedCreatedDate, due:normalizedDueDate, woType:nextType, title:formWithLatestUsage.faultDescription||nextType, faultEnabled:true, id:nextId, woNumber:nextId, outsideServices, partsCost:partsTotal, outsideServicesCost:outsideServicesSubtotal}});
     }
     // A higher/current WO meter reading becomes the equipment's current usage and feeds PM calculations.
@@ -3396,13 +3426,13 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       const nextMileage = mileageEntered && Number.isFinite(enteredMileage) ? Math.max(currentMileage, enteredMileage) : currentMileage;
       const meterChanged = nextHours > currentHours || nextMileage > currentMileage;
       if(meterChanged) {
-        if(selectedAttachment && selectedAttachmentParent){
-          const nextAttachments=(selectedAttachmentParent.attachments||[]).map(a=>String(a.id)===String(selectedAttachment.id)?{...a,currentHours:nextHours,hours:nextHours,currentMileage:nextMileage,mileage:nextMileage}:a);
-          dispatch({type:"UPDATE_EQ",payload:{...selectedAttachmentParent,attachments:nextAttachments}});
-        } else if(selectedEquipment) {
-          dispatch({type:"UPDATE_EQ", payload:{...selectedEquipment, currentHours:nextHours, hours:nextHours, currentMileage:nextMileage, mileage:nextMileage}});
-        }
-        dispatch({type:"ADD_USAGE_LOG", payload:{id:genId("USE"), equipmentId:meterAsset.id, date:normalizedCreatedDate, hours:hoursEntered?enteredHours:"", mileage:mileageEntered?enteredMileage:"", source:"Work Order", workOrderId:formWithLatestUsage.id||""}});
+        dispatch({type:"APPLY_WO_METER",payload:{assetId:meterAsset.id,parentId:selectedAttachmentParent?.id,hours:nextHours,mileage:nextMileage}});
+
+
+
+
+
+        dispatch({type:"ADD_USAGE_LOG", payload:{id:genId("USE"), equipmentId:meterAsset.id, date:readingDate, hours:hoursEntered?enteredHours:"", mileage:mileageEntered?enteredMileage:"", source:"Work Order", workOrderId:savedId||""}});
       }
     }
     savedFormBaseline.current = null;
@@ -3440,9 +3470,9 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     };
     dispatch({ type:"UPDATE_WO", payload:next });
     if(changes.status && (wo.status || "Open") !== "Completed" && nextStatus === "Completed") {
-      setTimeout(() => {
+
         if(confirm(`Work order ${next.id || next.woNumber || ""} was completed. Print it now?`)) printWO(next);
-      }, 0);
+
     }
   };
 
@@ -3467,13 +3497,13 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       if(typeof raw === "object") return raw.name || raw.location || raw.title || "";
       return String(raw || "").trim();
     })();
-    const usageMode = (eq?.usageType || wo.usageType || "hours").toLowerCase();
+    const usageMode = (attachment?.usageType || eq?.usageType || wo.usageType || "hours").toLowerCase();
     const usageDisplayLabel = usageMode === "mileage" ? "Mileage" : usageMode === "both" ? "Mileage / Hours" : "Hours";
     const usageDisplayValue = wo.usageNA ? "N/A" : (usageMode === "mileage"
-      ? (wo.usageMileage ? Number(wo.usageMileage).toLocaleString() : "")
+      ? (String(wo.usageMileage??"").trim() ? Number(wo.usageMileage).toLocaleString() : "")
       : usageMode === "both"
-        ? [wo.usageMileage ? Number(wo.usageMileage).toLocaleString() : "", wo.usageHours ? `${wo.usageHours} Hours` : ""].filter(Boolean).join(" / ")
-        : (wo.usageHours || ""));
+        ? [String(wo.usageMileage??"").trim() ? Number(wo.usageMileage).toLocaleString() : "", String(wo.usageHours??"").trim() ? `${wo.usageHours} Hours` : ""].filter(Boolean).join(" / ")
+        : (wo.usageHours ?? ""));
 
     const cleanInspectionTaskName = (value) => String(value || "").replace(/^\s*inspection\s*task\s*:\s*/i, "").trim();
     const printableDescription = wo.woType === "Inspection"
@@ -3621,7 +3651,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
           <div class="textBlock tall"><div class="fieldLabel">Mechanic Notes / Work Performed</div><div style="margin-top:5px;white-space:pre-wrap">${h(wo.mechanicNotes)||"&nbsp;"}</div></div>
         ${wo.woType==="Service" ? (()=>{
           const steps=Array.isArray(wo.taskProcedureSnapshot?.steps)&&wo.taskProcedureSnapshot.steps.length?wo.taskProcedureSnapshot.steps:(Array.isArray(wo.serviceStepLines)&&wo.serviceStepLines.length?wo.serviceStepLines:String(wo.serviceChecklist||"").split("\n").filter(Boolean));
-          return steps.length?`<div class="textBlock"><div class="fieldLabel">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th style="width:16%">Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td style="font-weight:900;white-space:nowrap">${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}</td></tr>`).join("")}</tbody></table></div>`:"";
+          return steps.length?`<div class="textBlock"><div class="fieldLabel">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th style="width:16%">Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td style="font-weight:900;white-space:nowrap">${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}${(wo.taskProcedureSnapshot?.stepNotes||wo.serviceStepNotes)?.[i]?`<br><small>${h((wo.taskProcedureSnapshot?.stepNotes||wo.serviceStepNotes)[i])}</small>`:""}</td></tr>`).join("")}</tbody></table></div>`:"";
         })() : ""}
         </section>` : ""}
         ${inspectionChecklistPrint}
@@ -3744,11 +3774,11 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
           <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, opacity:form.usageNA ? .65 : 1 }}>
             <div>
               <label style={{ display:"block", fontFamily:T.sans, fontSize:11, fontWeight:600, color:T.muted, marginBottom:4 }}>Current Hours</label>
-              <input style={inp} disabled={!!form.usageNA} type="number" step="0.1" value={form.usageHours||""} onChange={e=>setForm(f=>({...f,usageHours:e.target.value}))} placeholder="Enter current hours" />
+              <input style={inp} disabled={!!form.usageNA} type="number" step="0.1" value={form.usageHours??""} onChange={e=>setForm(f=>({...f,usageHours:e.target.value}))} placeholder="Enter current hours" />
             </div>
             <div>
               <label style={{ display:"block", fontFamily:T.sans, fontSize:11, fontWeight:600, color:T.muted, marginBottom:4 }}>Current Mileage</label>
-              <input style={inp} disabled={!!form.usageNA} type="number" step="1" value={form.usageMileage||""} onChange={e=>setForm(f=>({...f,usageMileage:e.target.value}))} placeholder="Enter current mileage" />
+              <input style={inp} disabled={!!form.usageNA} type="number" step="1" value={form.usageMileage??""} onChange={e=>setForm(f=>({...f,usageMileage:e.target.value}))} placeholder="Enter current mileage" />
             </div>
           </div>
           <div style={{ fontFamily:T.sans, fontSize:11, color:T.muted, marginTop:6 }}>If this equipment has no usage tracking selected, enter the reading here for the WO record, or select N/A when there is truly no hour/mileage value.</div>
@@ -3860,7 +3890,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
                 <input style={{ ...inp, textAlign:"center" }} type="number" min="0" step="0.01" placeholder="Used" title="Quantity used on this work order" value={p.qty||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]=arr[idx].kind==="lubricant"?priceWorkOrderFluid({...arr[idx],qty:e.target.value},state.lubricants||[]):{...arr[idx],qty:e.target.value}; return {...f,partsUsed:arr}; })} />
                 {!p.partId && p.kind!=="lubricant" && <input style={{ ...inp, textAlign:"center" }} type="number" min="0" step="0.01" placeholder="Received" title="Quantity purchased/received into inventory" value={p.receivedQty||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]={...arr[idx],receivedQty:e.target.value,receiptApplied:false}; return {...f,partsUsed:arr}; })} />}
                 <select aria-label={p.kind==="lubricant"?"Oil unit":"Part unit"} style={sel} value={p.unit||"ea"} onChange={e=>handleUnitSelectChange(e.target.value, p.unit||"ea", v=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; arr[idx]=arr[idx].kind==="lubricant"?priceWorkOrderFluid({...arr[idx],unit:v},state.lubricants||[]):{...arr[idx],unit:v}; return {...f,partsUsed:arr}; }))}>
-                  {p.kind==="lubricant"?<><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option>{!["qt","gal","L"].includes(p.unit)&&<option value={p.unit}>{p.unit} (saved unit)</option>}</>:<>{getUnitOptionsFromState(state).map(u=><option key={u} value={u}>{u}</option>)}<option value="__new_unit__">+ Add new...</option></>}
+                  {p.kind==="lubricant"?<><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option><option value="mL">Milliliters</option><option value="pt">US pints</option><option value="flOz">US fl oz</option>{!["qt","gal","L","mL","pt","flOz"].includes(p.unit)&&<option value={p.unit}>{p.unit} (saved unit)</option>}</>:<>{getUnitOptionsFromState(state).map(u=><option key={u} value={u}>{u}</option>)}<option value="__new_unit__">+ Add new...</option></>}
                 </select>
                 <input style={inp} {...decimalInputAttrs({ placeholder:"Cost / each" })} title="Enter cost per each OR total purchase cost" value={p.unitCost||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; const unitCost=sanitizeDecimalInput(e.target.value); const rq=+(arr[idx]?.receivedQty||0); arr[idx]={...arr[idx],unitCost,totalPurchaseCost:rq&&unitCost!==""?String(rq*(+unitCost)):arr[idx]?.totalPurchaseCost||""}; return {...f,partsUsed:arr}; })} />
                 {!p.partId && p.kind!=="lubricant" && <input style={inp} {...decimalInputAttrs({ placeholder:"Total purchase $" })} title="Enter total purchase cost OR cost per each" value={p.totalPurchaseCost||""} onChange={e=>setForm(f=>{ const arr=[...(f.partsUsed||[])]; const totalPurchaseCost=sanitizeDecimalInput(e.target.value); const rq=+(arr[idx]?.receivedQty||0); arr[idx]={...arr[idx],totalPurchaseCost,unitCost:rq&&totalPurchaseCost!==""?String((+totalPurchaseCost)/rq):arr[idx]?.unitCost||""}; return {...f,partsUsed:arr}; })} />}
@@ -3961,9 +3991,9 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
             <Field label="Fluid Type"><select style={sel} value={newFluid.type} onChange={e=>setNewFluid(f=>({...f,type:e.target.value}))}>{["Engine Oil","Hydraulic Fluid","Coolant","Gear Oil","Transmission Fluid","Grease","Other Fluid"].map(x=><option key={x}>{x}</option>)}</select></Field>
             <Field label="Grade"><input style={inp} value={newFluid.grade} onChange={e=>setNewFluid(f=>({...f,grade:e.target.value}))}/></Field>
             <Field label="Quantity Received"><input style={inp} type="number" min="0" step="0.01" value={newFluid.containerQty} onChange={e=>setNewFluid(f=>({...f,containerQty:e.target.value}))}/></Field>
-            <Field label="Received Unit"><select style={sel} value={newFluid.containerUnit} onChange={e=>setNewFluid(f=>({...f,containerUnit:e.target.value}))}><option value="gal">Gallons</option><option value="qt">Quarts</option><option value="L">Liters</option></select></Field>
+            <Field label="Received Unit"><select style={sel} value={newFluid.containerUnit} onChange={e=>setNewFluid(f=>({...f,containerUnit:e.target.value}))}><option value="gal">Gallons</option><option value="qt">Quarts</option><option value="L">Liters</option><option value="mL">Milliliters</option><option value="pt">US pints</option><option value="flOz">US fl oz</option></select></Field>
             <Field label="Total Purchase Cost"><input style={inp} type="number" min="0" step="0.01" value={newFluid.totalPrice} onChange={e=>setNewFluid(f=>({...f,totalPrice:e.target.value}))}/></Field>
-            <Field label="Amount Used"><div style={{display:"flex",gap:5}}><input aria-label="Amount used" style={{...inp,width:75,minWidth:0,flex:1}} type="number" min="0" step="0.01" value={newFluid.usedQty} onChange={e=>setNewFluid(f=>({...f,usedQty:e.target.value}))}/><select aria-label="Unit used" style={{...sel,width:95,minWidth:0,flex:1}} value={newFluid.usedUnit} onChange={e=>setNewFluid(f=>({...f,usedUnit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option></select></div></Field>
+            <Field label="Amount Used"><div style={{display:"flex",gap:5}}><input aria-label="Amount used" style={{...inp,width:75,minWidth:0,flex:1}} type="number" min="0" step="0.01" value={newFluid.usedQty} onChange={e=>setNewFluid(f=>({...f,usedQty:e.target.value}))}/><select aria-label="Unit used" style={{...sel,width:95,minWidth:0,flex:1}} value={newFluid.usedUnit} onChange={e=>setNewFluid(f=>({...f,usedUnit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option><option value="mL">Milliliters</option><option value="pt">US pints</option><option value="flOz">US fl oz</option></select></div></Field>
           </div>
           {Number(newFluid.containerQty)>0&&Number(newFluid.usedQty)>0&&Number.isFinite(fluidQuantityGallons(newFluid.usedQty,newFluid.usedUnit))&&<div role="status" style={{marginTop:10,fontSize:13,fontWeight:700}}>Cost for {newFluid.usedQty} {newFluid.usedUnit}: {moneyFmt(fluidQuantityGallons(newFluid.usedQty,newFluid.usedUnit)*fluidPurchaseCostPerGallon(newFluid))}</div>}
           <div style={{display:"flex",gap:8,marginTop:10}}><Btn small onClick={addNewFluidToWO}>Add & Use Fluid</Btn><Btn small variant="secondary" onClick={()=>setShowNewFluid(false)}>Cancel</Btn></div>
@@ -3972,7 +4002,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
           <div style={{fontWeight:800,marginBottom:8}}>Use Lubricant / Fluid From Inventory</div>
           <div style={{display:"grid",gridTemplateColumns:"minmax(150px,2fr) minmax(170px,1fr) auto auto",gap:8,alignItems:"end"}}>
             <Field label="Lubricant / Fluid"><select style={sel} value={lubricantPick.id} onChange={e=>setLubricantPick(x=>({...x,id:e.target.value}))}><option value="">Select fluid…</option>{(state.lubricants||[]).filter(l=>(+l.onHand||0)>0).map(l=><option key={l.id} value={l.id}>{l.name}{l.grade?` — ${l.grade}`:""} — {(+l.onHand||0).toFixed(2)} gal</option>)}</select></Field>
-            <Field label="Amount / Unit"><div style={{display:"flex",gap:5,minWidth:0}}><input aria-label="Fluid amount" style={{...inp,width:72,minWidth:0,flex:"1 1 70px"}} type="number" min="0" step="0.01" value={lubricantPick.qty} onChange={e=>setLubricantPick(x=>({...x,qty:e.target.value}))}/><select aria-label="Fluid unit" style={{...sel,width:98,minWidth:0,flex:"1 1 90px"}} value={lubricantPick.unit} onChange={e=>setLubricantPick(x=>({...x,unit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option></select></div></Field>
+            <Field label="Amount / Unit"><div style={{display:"flex",gap:5,minWidth:0}}><input aria-label="Fluid amount" style={{...inp,width:72,minWidth:0,flex:"1 1 70px"}} type="number" min="0" step="0.01" value={lubricantPick.qty} onChange={e=>setLubricantPick(x=>({...x,qty:e.target.value}))}/><select aria-label="Fluid unit" style={{...sel,width:98,minWidth:0,flex:"1 1 90px"}} value={lubricantPick.unit} onChange={e=>setLubricantPick(x=>({...x,unit:e.target.value}))}><option value="qt">Quarts</option><option value="gal">Gallons</option><option value="L">Liters</option><option value="mL">Milliliters</option><option value="pt">US pints</option><option value="flOz">US fl oz</option></select></div></Field>
             <Btn small onClick={addLubricantLine}>Add Fluid</Btn><Btn small variant="secondary" onClick={()=>setShowLubricantPicker(false)}>Cancel</Btn>
           </div>
           {lubricantPick.id&&Number(lubricantPick.qty)>0&&<div role="status" style={{marginTop:10,fontSize:13,fontWeight:700}}>Cost for {lubricantPick.qty} {lubricantPick.unit}: {moneyFmt(fluidQuantityGallons(lubricantPick.qty,lubricantPick.unit)*fluidPurchaseCostPerGallon((state.lubricants||[]).find(fluid=>String(fluid.id)===String(lubricantPick.id))||{}))}</div>}
@@ -4288,9 +4318,10 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const mergedTasks=combinedSchedules.map(s=>({schedule:s,task:(state.pmTasks||[]).find(t=>String(t.id)===String(s.taskId))||{}}));
     const combinedSteps=combinedSchedules.length>1 ? mergedTasks.flatMap(({schedule,task:t})=>{
       const lines=(Array.isArray(t.steps)?t.steps:String(t.steps||"").split(/\n+/)).map(x=>String(x?.text||x?.step||x||"").trim()).filter(Boolean);
-      return [`[${t.name||schedule.task||"PM Service"}]`,...lines];
+      return lines.map(line=>`${t.name||schedule.task||"PM Service"} — ${line}`);
     }) : stepLines;
-    dispatch({type:"ADD_WO",payload:{id:genWOId(eq?.id||sch.equipmentId,"Service"),title:combinedSchedules.length>1?`Combined PM — ${mergedTasks.map(({task:t,schedule:x})=>t.name||x.task||"PM").join(" + ")}`:(task.name||sch.task||"PM Service"),equipment:sch.equipmentId,status:"Open",priority:state.settings?.defaultPriority || "Medium",woType:"Service",equipmentStatus:eq?.status||"Fully Operational",created:today(),due:sch.nextDueDate||today(),tech:"",laborHours:0,laborCost:0,partsCost:0,description:task.description||task.name||sch.task||"PM Service",workPerformed:combinedSteps.join("\n"),serviceSteps:combinedSteps.join("\n"),serviceStepLines:combinedSteps,steps:combinedSteps,serviceChecklist:combinedSteps.join("\n"),serviceStepNotes:Array.isArray(task.stepNotes)?[...task.stepNotes]:[],taskProcedureSnapshot:{taskId:task.id||sch.taskId,name:combinedSchedules.length>1?"Combined PM":(task.name||sch.task||"PM Service"),steps:[...combinedSteps],stepNotes:Array.isArray(task.stepNotes)?[...task.stepNotes]:[],capturedAt:new Date().toISOString()},procedureMode:"library",procedureTaskId:task.id||sch.taskId||"",equipmentType:eq?.assetType||"Equipment",parentId:eq?.parentId||null,parentName:eq?.parentName||null,mechanicNotes:"",faultEnabled:true,faultDescription:task.description||task.name||sch.task||"PM Service",usageType:mode,usageHours:mode==="mileage"?"":currentHours,usageMileage:mode==="hours"?"":currentMileage,usageNA:!eq?.trackUsage,partsUsed:mergedTasks.flatMap(({task:t})=>Array.isArray(t.parts)?t.parts.map(p=>({...p})):[]),outsideServices:[],scheduleId:sch.id,pmScheduleIds:combinedSchedules.map(x=>x.id),pmTaskId:task.id||sch.taskId}});
+    const combinedNotes=mergedTasks.length>1?mergedTasks.flatMap(({task:t})=>[...normalizeStepLines(t.steps).map((_,i)=>t.stepNotes?.[i]||"")]):(task.stepNotes||[]);
+    dispatch({type:"ADD_WO",payload:{id:genWOId(eq?.id||sch.equipmentId,"Service"),title:combinedSchedules.length>1?`Combined PM — ${mergedTasks.map(({task:t,schedule:x})=>t.name||x.task||"PM").join(" + ")}`:(task.name||sch.task||"PM Service"),equipment:sch.equipmentId,status:"Open",priority:state.settings?.defaultPriority || "Medium",woType:"Service",equipmentStatus:eq?.status||"Fully Operational",created:today(),due:sch.nextDueDate||today(),tech:"",laborHours:0,laborCost:0,partsCost:0,description:mergedTasks.map(({task:t,schedule:s})=>t.description||t.name||s.task).filter(Boolean).join("\n"),workPerformed:combinedSteps.join("\n"),serviceSteps:combinedSteps.join("\n"),serviceStepLines:combinedSteps,steps:combinedSteps,serviceChecklist:combinedSteps.join("\n"),serviceStepNotes:[...combinedNotes],taskProcedureSnapshot:{taskId:task.id||sch.taskId,name:combinedSchedules.length>1?"Combined PM":(task.name||sch.task||"PM Service"),steps:[...combinedSteps],stepNotes:[...combinedNotes],capturedAt:new Date().toISOString()},procedureMode:"library",procedureTaskId:combinedSchedules.length>1?"":task.id||sch.taskId||"",equipmentType:eq?.assetType||"Equipment",parentId:eq?.parentId||null,parentName:eq?.parentName||null,mechanicNotes:"",faultEnabled:true,faultDescription:task.description||task.name||sch.task||"PM Service",usageType:mode,usageHours:mode==="mileage"?"":currentHours,usageMileage:mode==="hours"?"":currentMileage,usageNA:!eq?.trackUsage||usageTrackingIsOff(eq),partsUsed:mergedTasks.flatMap(({task:t})=>Array.isArray(t.parts)?t.parts.map(p=>({...p})):[]),outsideServices:[],scheduleId:sch.id,pmScheduleIds:combinedSchedules.map(x=>x.id),pmTaskId:task.id||sch.taskId}});
   };
   const createDueInspectionWO = (sch) => {
     const eq=resolveMaintainableAsset(sch.equipmentId);
@@ -4900,7 +4931,7 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
         <section class="section"><div class="section-title">Work Details</div><div class="textBlock tall"><b>Problem Reported / Work Description</b><br>${h(wo.description || wo.faultDescription)||"&nbsp;"}<br><br><b>Mechanic Notes / Work Performed</b><br>${h(wo.mechanicNotes || wo.workPerformed)||"&nbsp;"}</div></section>
         ${typeLower.includes("service") || typeLower.includes("prevent") ? (() => {
           const steps = Array.isArray(wo.taskProcedureSnapshot?.steps) ? wo.taskProcedureSnapshot.steps : normalizeStepLines(wo.serviceStepLines || wo.serviceChecklist || wo.serviceSteps || "");
-          return steps.length ? `<section class="section"><div class="section-title">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th>Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td>${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}</td></tr>`).join("")}</tbody></table></section>` : "";
+          return steps.length ? `<section class="section"><div class="section-title">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th>Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td>${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}${(wo.taskProcedureSnapshot?.stepNotes||wo.serviceStepNotes)?.[i]?`<br><small>${h((wo.taskProcedureSnapshot?.stepNotes||wo.serviceStepNotes)[i])}</small>`:""}</td></tr>`).join("")}</tbody></table></section>` : "";
         })() : ""}
         ${typeLower.includes("inspection") && inspectionRowsForPrint.length ? `<section class="section"><div class="section-title">Inspection Checklist</div><table class="data-table"><thead><tr><th style="width:55%">Step</th><th style="width:15%">Pass / Fail</th><th style="width:30%">Comment</th></tr></thead><tbody>${inspectionRowsForPrint.map((r,i)=>`<tr><td>${i+1}. ${h(r.step)||"&nbsp;"}</td><td><b>${h(r.result)||"—"}</b></td><td>${h(r.comment)||"—"}</td></tr>`).join("")}</tbody></table></section>` : ""}
         <section class="section" data-print-item="Parts and Labor Summary">
@@ -5508,11 +5539,11 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
                   <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, opacity:historyWO.usageNA ? .65 : 1 }}>
                     <div>
                       <label style={{ display:"block", fontFamily:T.sans, fontSize:11, fontWeight:600, color:T.muted, marginBottom:4 }}>Current Hours</label>
-                      <input style={inp} disabled={!!historyWO.usageNA} type="number" step="0.1" value={historyWO.usageHours||""} onChange={e=>setHistoryWOField("usageHours", e.target.value)} />
+                      <input style={inp} disabled={!!historyWO.usageNA} type="number" step="0.1" value={historyWO.usageHours??""} onChange={e=>setHistoryWOField("usageHours", e.target.value)} />
                     </div>
                     <div>
                       <label style={{ display:"block", fontFamily:T.sans, fontSize:11, fontWeight:600, color:T.muted, marginBottom:4 }}>Current Mileage</label>
-                      <input style={inp} disabled={!!historyWO.usageNA} type="number" step="1" value={historyWO.usageMileage||""} onChange={e=>setHistoryWOField("usageMileage", e.target.value)} />
+                      <input style={inp} disabled={!!historyWO.usageNA} type="number" step="1" value={historyWO.usageMileage??""} onChange={e=>setHistoryWOField("usageMileage", e.target.value)} />
                     </div>
                   </div>
                 </div>
@@ -6170,13 +6201,14 @@ function Parts({ state, dispatch }) {
       setModal(null);
       return;
     }
-    if(!form.name) return alert("Nomenclature required.");
+    if(!String(form.name||"").trim()) return alert("Nomenclature required.");
     if(!String(form.location||"").trim()) return alert("Choose a Parts Storage Location. Add storage locations in Settings first.");
     const sku = String(form.partNumber||"").trim().toLowerCase();
     if(sku && (!existing || sku !== String(existing.partNumber||"").trim().toLowerCase()) && parts.some(p=>String(p.partNumber||"").trim().toLowerCase()===sku && String(p.id)!==String(form.id||""))) {
       alert(`Part #${form.partNumber} already exists in inventory. Edit the existing part or receive stock against it instead of creating a duplicate.`);
       return;
     }
+    if(existing&&!sku&&!samePartIdentity(existing,form)&&parts.some(p=>String(p.id)!==String(form.id)&&samePartIdentity(p,form)))return alert("A part with this name and unit already exists without a part number. Use the existing record or enter a distinct part number.");
     if(!existing) {
       const match=resolveInventoryPart(parts,form);
       if(match.error)return alert(match.error);
@@ -6271,7 +6303,7 @@ function Parts({ state, dispatch }) {
           <Field label="Type"><select style={sel} value={lubForm.type} onChange={e=>setLubForm(f=>({...f,type:e.target.value}))}><option>Engine Oil</option><option>Hydraulic Fluid</option><option>Coolant</option><option>Gear Oil</option><option>Transmission Fluid</option><option>Grease</option><option>Other Fluid</option></select></Field>
           <Field label="Grade / Specification"><input style={inp} value={lubForm.grade} onChange={e=>setLubForm(f=>({...f,grade:e.target.value}))} placeholder="SAE 10W-30 / API CK-4"/></Field>
           <Field label="Container Quantity"><input style={inp} type="number" step="0.01" value={lubForm.containerQty} onChange={e=>setLubForm(f=>({...f,containerQty:e.target.value}))}/></Field>
-          <Field label="Container Unit"><select style={sel} value={lubForm.containerUnit} onChange={e=>setLubForm(f=>({...f,containerUnit:e.target.value}))}><option value="gal">Gallons</option><option value="qt">Quarts</option><option value="L">Liters</option><option value="drum">55-gal Drum(s)</option></select></Field>
+          <Field label="Container Unit"><select style={sel} value={lubForm.containerUnit} onChange={e=>setLubForm(f=>({...f,containerUnit:e.target.value}))}><option value="gal">Gallons</option><option value="qt">Quarts</option><option value="L">Liters</option><option value="mL">Milliliters</option><option value="pt">US pints</option><option value="flOz">US fl oz</option><option value="drum">55-gal Drum(s)</option></select></Field>
           <Field label="Total Purchase Price ($)"><input style={inp} type="number" step="0.01" value={lubForm.totalPrice} onChange={e=>setLubForm(f=>({...f,totalPrice:e.target.value}))}/></Field>
         </div>
         <div style={{display:"flex",gap:8,marginTop:8}}><Btn onClick={addLubricant}>{lubForm.id?"Save Fluid":"Add Fluid"}</Btn>{lubForm.id&&<Btn variant="secondary" onClick={()=>setLubForm({id:"",name:"",type:"Engine Oil",grade:"",containerQty:"",containerUnit:"gal",totalPrice:"",onHand:"",notes:""})}>Cancel</Btn>}</div>
@@ -6573,7 +6605,7 @@ function Inspections({ state, dispatch }) {
       ...base,
       equipmentIds:schedule ? [base.equipmentId].filter(Boolean) : [],
       taskIds:schedule ? [base.taskId].filter(Boolean) : [],
-      lastInspectionDate:base.lastInspectionDate || base.lastDoneDate || base.lastTriggered || ""
+      lastInspectionDate:base.lastInspectionDate ?? base.lastDoneDate ?? base.lastTriggered ?? ""
     });
     setModal("schedule");
   };
@@ -6613,7 +6645,7 @@ function Inspections({ state, dispatch }) {
         frequency:selected?.frequency || scheduleForm.frequency || "Monthly",
         nextDueDate:calculatedNextDue,
         lastDoneDate:scheduleForm.lastInspectionDate || scheduleForm.lastDoneDate || "",
-        lastTriggered:scheduleForm.lastTriggered || scheduleForm.lastInspectionDate || "",
+        lastTriggered:scheduleForm.lastTriggered || "",
         id:existingId || genId("IS"),
         created:scheduleForm.created || today(),
         updated:today()
@@ -6655,12 +6687,12 @@ function Inspections({ state, dispatch }) {
   const removeTaskFile = (id) => setTaskForm(f=>({ ...f, attachments:(f.attachments||[]).filter(a=>a.id!==id) }));
 
   const nextDateFrom = (date, interval, unit) => {
-    const d = new Date(date || today());
+    const d = new Date(String(date || today()).slice(0,10)+"T12:00:00Z");
     const n = Number(interval || 1);
-    if(unit === "days") d.setDate(d.getDate() + n);
-    if(unit === "weeks") d.setDate(d.getDate() + (n * 7));
-    if(unit === "months") d.setMonth(d.getMonth() + n);
-    if(unit === "years") d.setFullYear(d.getFullYear() + n);
+    if(unit === "days") d.setUTCDate(d.getUTCDate() + n);
+    if(unit === "weeks") d.setUTCDate(d.getUTCDate() + (n * 7));
+    if(unit === "months") d.setUTCMonth(d.getUTCMonth() + n);
+    if(unit === "years") d.setUTCFullYear(d.getUTCFullYear() + n);
     return d.toISOString().split("T")[0];
   };
 
@@ -6920,7 +6952,7 @@ function Inspections({ state, dispatch }) {
                 </div>
               </button>
               {isExpanded && <div style={{ padding:12, borderTop:`1px solid ${T.border}`, background:T.card }}>
-                <div className="mf-inspection-detail-mobile">{row.items.map(s=>{const task=taskById(s.taskId);return <div key={s.id} style={{border:`1px solid ${T.border}`,borderRadius:10,padding:12,marginBottom:10,minWidth:0}}><div style={{fontWeight:800,overflowWrap:"anywhere",marginBottom:9}}>{task?.name||"Missing task"}</div><div style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:10,fontSize:12}}>{[["Every",scheduleFrequencyLabel(s)],["Last Inspection",s.lastInspectionDate||s.lastDoneDate||"—"],["Next Inspection",s.nextDueDate||"—"],["Last Triggered",s.lastTriggered||"—"]].map(([label,value])=><div key={label} style={{minWidth:0,overflowWrap:"anywhere"}}><div style={{color:T.muted,fontSize:11}}>{label}</div><b>{value}</b></div>)}</div>{s.notes&&<div style={{fontSize:12,marginTop:9,overflowWrap:"anywhere"}}>{s.notes}</div>}<div style={{display:"flex",gap:7,flexWrap:"wrap",marginTop:12}}><Btn variant="secondary" onClick={()=>triggerInspection(s)}>Trigger WO</Btn><Btn variant="secondary" onClick={()=>openSchedule(s)}>Edit</Btn><Btn variant="danger" onClick={()=>{if(confirm("Delete this inspection assignment?")) dispatch({type:"DELETE_INSPECTION_SCHEDULE",payload:s.id});}}>Delete</Btn></div></div>})}</div>
+                <div className="mf-inspection-detail-mobile">{row.items.map(s=>{const task=taskById(s.taskId);return <div key={s.id} style={{border:`1px solid ${T.border}`,borderRadius:10,padding:12,marginBottom:10,minWidth:0}}><div style={{fontWeight:800,overflowWrap:"anywhere",marginBottom:9}}>{task?.name||"Missing task"}</div><div style={{display:"grid",gridTemplateColumns:"repeat(2,minmax(0,1fr))",gap:10,fontSize:12}}>{[["Every",scheduleFrequencyLabel(s)],["Last Inspection",s.lastInspectionDate||s.lastDoneDate||"—"],["Next Inspection",s.nextDueDate||"—"],["Last Triggered",s.lastTriggered||"—"]].map(([label,value])=><div key={label} style={{minWidth:0,overflowWrap:"anywhere"}}><div style={{color:T.muted,fontSize:11}}>{label}</div>{label==="Last Inspection"||label==="Next Inspection"?<button type="button" onClick={()=>openSchedule(s)} style={{padding:"6px 0",border:0,background:"none",color:T.accent,fontWeight:700}}>{value} ✎</button>:<b>{value}</b>}</div>)}</div>{s.notes&&<div style={{fontSize:12,marginTop:9,overflowWrap:"anywhere"}}>{s.notes}</div>}<div style={{display:"flex",gap:7,flexWrap:"wrap",marginTop:12}}><Btn variant="secondary" onClick={()=>triggerInspection(s)}>Trigger WO</Btn><Btn variant="secondary" onClick={()=>openSchedule(s)}>Edit</Btn><Btn variant="danger" onClick={()=>{if(confirm("Delete this inspection assignment?")) dispatch({type:"DELETE_INSPECTION_SCHEDULE",payload:s.id});}}>Delete</Btn></div></div>})}</div>
                 <div className="mf-inspection-detail-desktop" style={{ overflowX:"auto" }}> 
                   <table style={{ width:"100%", borderCollapse:"collapse", fontFamily:T.sans, fontSize:13 }}>
                     <thead><tr style={{ background:T.grayLt }}>
@@ -6931,7 +6963,7 @@ function Inspections({ state, dispatch }) {
                         <tr key={s.id} style={{ borderBottom:`1px solid ${T.border}` }}>
                           <td style={{ padding:"10px", fontWeight:800, color:T.text }}>{task?.name || "Missing task"}</td>
                           <td style={{ padding:"10px", color:T.subtext }}>{scheduleFrequencyLabel(s)}</td>
-                          <td style={{ padding:"10px", fontFamily:T.mono, color:T.subtext }}>{s.lastInspectionDate || s.lastDoneDate || "—"}</td>
+                          <td style={{ padding:"10px", fontFamily:T.mono, color:T.subtext }}><button type="button" style={{color:T.accent,background:"none",border:0,cursor:"pointer"}} onClick={()=>openSchedule(s)}>{s.lastInspectionDate || s.lastDoneDate || "Set date"} ✎</button></td>
                           <td style={{ padding:"10px", fontFamily:T.mono, color:T.text }}>{s.nextDueDate || "—"}</td>
                           <td style={{ padding:"10px", fontFamily:T.mono, color:T.subtext }}>{s.lastTriggered || "—"}</td>
                           <td style={{ padding:"10px", maxWidth:220, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis", color:T.subtext }}>{s.notes || "—"}</td>
@@ -7148,6 +7180,7 @@ function EquipmentPMSchedule({state,dispatch,readOnly=false}) {
 }
 
 function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySave }) {
+  const [section,setSection]=useState("tasks");
   const [modal, setModal]         = useState(null); /* null | "edit" | "schedule" | "manualTrigger" */
   const [form, setForm]           = useState({});
   const blankPMScheduleForm = () => ({ equipmentId:"", equipmentIds:[], taskId:"", taskIds:[], task:"", triggerType:"time", timeInterval:"", timeUnit:"months", usageInterval:"", usageType:"hours", lastDoneDate:today(), lastDoneUsage:"" });
@@ -7234,12 +7267,12 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
   /* Compute next due date */
   const nextDueDate = (lastDate, intervalVal, unit) => {
     if(!lastDate||!intervalVal) return "";
-    const d = new Date(lastDate);
+    const d = new Date(String(lastDate).slice(0,10)+"T12:00:00Z");
     const n = +intervalVal;
-    if(unit==="days")   d.setDate(d.getDate()+n);
-    if(unit==="weeks")  d.setDate(d.getDate()+n*7);
-    if(unit==="months") d.setMonth(d.getMonth()+n);
-    if(unit==="years")  d.setFullYear(d.getFullYear()+n);
+    if(unit==="days")   d.setUTCDate(d.getUTCDate()+n);
+    if(unit==="weeks")  d.setUTCDate(d.getUTCDate()+n*7);
+    if(unit==="months") d.setUTCMonth(d.getUTCMonth()+n);
+    if(unit==="years")  d.setUTCFullYear(d.getUTCFullYear()+n);
     return d.toISOString().split("T")[0];
   };
 
@@ -7461,8 +7494,8 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
     const eq = maintainableAssets.find(e=>String(e.id)===String(equipmentId));
     const logs = (state.usageLogs||[]).filter(l=>String(l.equipmentId)===String(equipmentId));
     const usageMode = (eq?.usageType || sch?.usageType || "hours").toLowerCase();
-    const currentHours = Math.max(...logs.map(l=>+(l.hours||0)), 0) || "";
-    const currentMileage = Math.max(...logs.map(l=>+(l.mileage||0)), 0) || "";
+    const currentHours = Math.max(+(eq?.currentHours||0),...logs.map(l=>+(l.hours||0)), 0) || "";
+    const currentMileage = Math.max(+(eq?.currentMileage||0),...logs.map(l=>+(l.mileage||0)), 0) || "";
     dispatch({type:"ADD_WO", payload:{
       id:woId,
       title:task.name||sch?.task||"PM Service",
@@ -7489,9 +7522,10 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
       usageType:usageMode,
       usageHours:usageMode==="mileage" ? "" : currentHours,
       usageMileage:usageMode==="hours" ? "" : currentMileage,
-      usageNA:!(eq?.trackUsage),
+      usageNA:!eq?.trackUsage||usageTrackingIsOff(eq),
       partsUsed:taskParts,
       scheduleId:sch?.id||null,
+      pmScheduleIds:sch?.pmScheduleIds||[],
       pmTaskId:task.id||sch?.taskId||null,
       equipmentType:eq?.assetType||"Equipment",
       parentId:eq?.parentId||null,
@@ -7507,6 +7541,14 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
     if(!sch) return;
     if((state.workOrders||[]).some(w=>w.woType==="Service"&&w.status!=="Completed"&&[w.scheduleId,...(w.pmScheduleIds||[])].some(id=>String(id)===String(sch.id)))) return alert("An active work order already exists for this PM assignment.");
     const task = pmTasks.find(t=>t.id===sch.taskId) || { id:sch.taskId, name:sch.task, description:"", steps:[], parts:[] };
+    const key=mfPMOccurrenceKey(sch);
+    const matches=key&&mfScheduleDue(sch,state)?schedules.filter(s=>String(s.id)!==String(sch.id)&&mfPMOccurrenceKey(s)===key&&mfScheduleDue(s,state)&&!hasActivePMWorkOrder(s)):[];
+    if(matches.length&&confirm("Combine these due tasks into one service order? Cancel creates only the selected task.\\n"+[sch,...matches].map(s=>s.task).join("\\n"))){
+      const group=[sch,...matches];
+      const tasks=group.map(s=>pmTasks.find(t=>String(t.id)===String(s.taskId))||{name:s.task});
+      const rows=tasks.flatMap(t=>normalizeStepLines(t.steps).map((step,i)=>({step:(t.name||"Service")+" — "+step,note:t.stepNotes?.[i]||""})));
+      return createPMWorkOrderFromTask(sch.equipmentId,{name:tasks.map(t=>t.name).join(" + "),description:tasks.map(t=>t.description).filter(Boolean).join("\\n"),steps:rows.map(r=>r.step),stepNotes:rows.map(r=>r.note),parts:tasks.flatMap(t=>t.parts||[])},manual,{...sch,pmScheduleIds:group.map(s=>s.id)});
+    }
     createPMWorkOrderFromTask(sch.equipmentId, task, manual, sch);
   };
 
@@ -7551,7 +7593,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
       usageType:usageMode,
       usageHours:usageMode==="mileage" ? "" : usageValue,
       usageMileage:usageMode==="mileage" ? usageValue : "",
-      usageNA:!eq?.trackUsage,
+      usageNA:!eq?.trackUsage||usageTrackingIsOff(eq),
       scheduleId:null,
       pmTaskId:null,
       standaloneService:true,
@@ -7630,14 +7672,17 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
 
   /* Task library */
   const openNewTask = () => { setEditTaskId(null); setTaskForm(blankTaskForm()); setTaskModal(true); };
-  const openEditTask = (t) => { setEditTaskId(t.id); setTaskForm({...t, triggers:t.triggers||[{type:"time",timeInterval:t.timeInterval||"",timeUnit:t.timeUnit||"months",usageInterval:"",usageType:"hours",usageMode:"every"}]}); setTaskModal(true); };
-  const copyPMTask = (t) => { setEditTaskId(null); setTaskForm({...t, id:undefined, name:`Copy of ${t.name||"PM Task"}`, steps:Array.isArray(t.steps)?[...t.steps]:[""], stepNotes:Array.isArray(t.stepNotes)?[...t.stepNotes]:[], parts:Array.isArray(t.parts)?t.parts.map(p=>({...p})):[{name:"",qty:"",unit:"ea"}], triggers:Array.isArray(t.triggers)?t.triggers.map(tr=>({...tr})):[{type:"time",timeInterval:t.timeInterval||"",timeUnit:t.timeUnit||"months",usageInterval:"",usageType:"hours",usageMode:"every"}]}); setTaskModal(true); };
+  const openEditTask = (t) => { setEditTaskId(t.id); setTaskForm({...t, steps:Array.isArray(t.steps)?t.steps.map(x=>typeof x==="string"?x:x?.step||x?.text||x?.name||""):(normalizeStepLines(t.steps).length?normalizeStepLines(t.steps):[""]), triggers:t.triggers||[{type:"time",timeInterval:t.timeInterval||"",timeUnit:t.timeUnit||"months",usageInterval:"",usageType:"hours",usageMode:"every"}]}); setTaskModal(true); };
+  const copyPMTask = (t) => { setEditTaskId(null); setTaskForm({...t, id:undefined, name:`Copy of ${t.name||"PM Task"}`, steps:Array.isArray(t.steps)?t.steps.map(x=>typeof x==="string"?x:x?.step||x?.text||x?.name||""):(normalizeStepLines(t.steps).length?normalizeStepLines(t.steps):[""]), stepNotes:Array.isArray(t.stepNotes)?[...t.stepNotes]:[], parts:Array.isArray(t.parts)?t.parts.map(p=>({...p})):[{name:"",qty:"",unit:"ea"}], triggers:Array.isArray(t.triggers)?t.triggers.map(tr=>({...tr})):[{type:"time",timeInterval:t.timeInterval||"",timeUnit:t.timeUnit||"months",usageInterval:"",usageType:"hours",usageMode:"every"}]}); setTaskModal(true); };
   const saveTask = () => {
     if(!taskForm.name) return alert("Task name required.");
+    const rows=(taskForm.steps||[]).map((step,i)=>({step:String(step||"").trim(),note:taskForm.stepNotes?.[i]||""})).filter(r=>r.step);
+    const cleanTask={...taskForm,name:taskForm.name.trim(),steps:rows.length?rows.map(r=>r.step):[""],stepNotes:rows.length?rows.map(r=>r.note):[""]};
+    if(!cleanTask.name)return alert("Task name required.");
     if(editTaskId) {
-      dispatch({type:"UPDATE_PM_TASK", payload:{...taskForm, parts:(taskForm.parts||[]).map(p=>({...p, unit:String(p.unit||"ea").trim()||"ea"})), id:editTaskId}});
+      dispatch({type:"UPDATE_PM_TASK", payload:{...cleanTask, parts:(taskForm.parts||[]).map(p=>({...p, unit:String(p.unit||"ea").trim()||"ea"})), id:editTaskId}});
     } else {
-      dispatch({type:"ADD_PM_TASK", payload:{...taskForm, parts:(taskForm.parts||[]).map(p=>({...p, unit:String(p.unit||"ea").trim()||"ea"})), id:genId("PMT")}});
+      dispatch({type:"ADD_PM_TASK", payload:{...cleanTask, parts:(taskForm.parts||[]).map(p=>({...p, unit:String(p.unit||"ea").trim()||"ea"})), id:genId("PMT")}});
     }
     setTaskModal(false); setEditTaskId(null); setTaskForm(blankTaskForm());
   };
@@ -7647,6 +7692,13 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
   const delTrigger   = i => setTaskForm(f=>{ const tr=[...(f.triggers||[])]; tr.splice(i,1); return {...f,triggers:tr}; });
   const savedStepOptions = [...new Set((pmTasks||[]).flatMap(t=>Array.isArray(t.steps)?t.steps:[]).map(s=>String(s||"").trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
   const addTaskStep  = () => setTaskForm(f=>({...f,steps:[...(f.steps||[]),""],stepNotes:[...(f.stepNotes||[]),""]}));
+  const moveStep=(i,delta)=>setTaskForm(f=>{
+    const steps=[...f.steps], notes=steps.map((_,j)=>f.stepNotes?.[j]||""), j=i+delta;
+    if(j<0||j>=steps.length)return f;
+    [steps[i],steps[j]]=[steps[j],steps[i]];
+    [notes[i],notes[j]]=[notes[j],notes[i]];
+    return {...f,steps,stepNotes:notes};
+  });
   const setStep      = (i,v) => setTaskForm(f=>{ const s=[...(f.steps||[])]; s[i]=v; return {...f,steps:s}; });
   const setStepNote  = (i,v) => setTaskForm(f=>{ const n=[...(f.stepNotes||[])]; n[i]=v; return {...f,stepNotes:n}; });
 
@@ -7744,7 +7796,10 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
       {syncStatus==="saving" && <div role="status" style={{padding:12,marginBottom:12,background:T.amberLt,borderRadius:8,fontSize:13}}>Saving changes… Wait for Saved before refreshing or closing this page.</div>}
       {syncStatus==="error" && <div role="alert" style={{padding:12,marginBottom:12,background:T.redLt,borderRadius:8,fontSize:13}}><b>Changes have not been saved to your account.</b> Keep this page open and retry. {lastSaveError?.message&&<div style={{marginTop:6,overflowWrap:"anywhere"}}>{lastSaveError.message}</div>}{onRetrySave&&<Btn small onClick={onRetrySave} style={{marginTop:8}}>Retry Save</Btn>}</div>}
       {syncStatus==="saved" && <div role="status" style={{padding:10,marginBottom:12,color:T.green,fontSize:13}}>✓ Saved to your account.</div>}
-      <ManualPMWarning state={state}/>
+      <div style={{display:"flex",gap:8,marginBottom:16,flexWrap:"wrap"}}>
+        {["tasks","schedule"].map(k=><Btn key={k} variant={section===k?"primary":"secondary"} onClick={()=>setSection(k)}>{k==="tasks"?`PM Tasks (${pmTasks.length})`:"PM Schedule"}</Btn>)}
+      </div>
+      {section==="schedule"?<><ManualPMWarning state={state}/><EquipmentPMSchedule state={state} dispatch={dispatch}/></>:<>
       {/* Auto-trigger banner */}
       {triggered.length>0 && (
         <div style={{ background:T.redLt, border:`1px solid ${T.red}`, borderRadius:8, padding:"12px 16px", marginBottom:16, display:"flex", gap:10, alignItems:"center" }}>
@@ -7755,7 +7810,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
         </div>
       )}
 
-      <EquipmentPMSchedule state={state} dispatch={dispatch}/>
+
 
       <div className="mf-pm-actions" style={{ display:"flex", gap:8, justifyContent:"flex-end", marginBottom:16 }}>
         <Btn variant="secondary" onClick={()=>{ setSelectedTaskId(pmTasks[0]?.id||null); setShowTaskLib(true); }}>
@@ -7855,6 +7910,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
           </>
         )}
       </div>
+      </>}
 
       {modal==="standaloneService" && (
         <Modal title="New Service Work Order" maxWidth={760} onClose={()=>{ setModal(null); setServiceWOForm(blankServiceWOForm()); }}>
@@ -8026,7 +8082,8 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
                 <div key={i} style={{ marginBottom:10, padding:10, border:`1px solid ${T.border}`, borderRadius:9, background:T.card }}>
                   <div style={{ display:"flex", gap:6, alignItems:"center" }}>
                     <span style={{ fontFamily:T.mono, fontSize:11, color:T.muted, minWidth:20 }}>{i+1}.</span>
-                    <input list="pm-saved-step-options" style={{ ...inp, flex:1 }} value={step} autoFocus={i===(taskForm.steps||[]).length-1 && step===""} onPaste={pasteTaskStep(i)} onChange={e=>setStep(i,e.target.value)} placeholder="Choose a saved step or type a new one..." />
+                    <input list="pm-saved-step-options" style={{ ...inp, flex:1,minWidth:0 }} value={step} autoFocus={i===(taskForm.steps||[]).length-1 && step===""} onPaste={pasteTaskStep(i)} onChange={e=>setStep(i,e.target.value)} placeholder="Choose a saved step or type a new one..." />
+                    {[-1,1].map(d=><button type="button" key={d} aria-label={d<0?"Move step up":"Move step down"} disabled={i+d<0||i+d>=taskForm.steps.length} onClick={()=>moveStep(i,d)}>{d<0?"↑":"↓"}</button>)}
                     {(taskForm.steps||[]).length>1&&<button onClick={()=>delStep(i)} style={{ background:"none", border:"none", color:T.red, cursor:"pointer", fontSize:18, lineHeight:1 }}>×</button>}
                   </div>
                   <input style={{...inp,marginTop:7,marginLeft:26,width:"calc(100% - 26px)"}} value={(taskForm.stepNotes||[])[i]||""} onChange={e=>setStepNote(i,e.target.value)} placeholder="Optional instruction / specification for this step..." />
@@ -8410,7 +8467,7 @@ function UsageTracking({ state, dispatch }) {
   const [usageSearch, setUsageSearch] = useState("");
   const [usageSort, setUsageSort] = useState("asc");
 
-  const trackableEq = (state.equipment||[]).filter(e=>e.trackUsage);
+  const trackableEq = (state.equipment||[]).filter(e=>e.trackUsage&&!usageTrackingIsOff(e));
   const allLogs     = state.usageLogs || [];
 
   const logsFor  = (eqId) => allLogs
@@ -10447,7 +10504,55 @@ function ReportFuel({ state }) {
 
 
 /* PERFORMANCE & ACTIVITY --------------------------------------------------- */
-function PerformanceActivity({ state }) {
+const recoveryPageId=Date.now()+"-"+Math.random().toString(36).slice(2);
+let recoveryDatabase;
+function recoveryStore(){
+  if(!recoveryDatabase) recoveryDatabase=new Promise((resolve,reject)=>{
+    const request=indexedDB.open("MaintForgeLocalRecovery",1);
+    request.onupgradeneeded=()=>request.result.createObjectStore("pending");
+    request.onerror=()=>reject(request.error);
+    request.onsuccess=()=>resolve(request.result);
+  });
+  return recoveryDatabase;
+}
+async function recoveryWrite(key,revision,state){
+  const db=await recoveryStore();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction("pending","readwrite"),store=tx.objectStore("pending");
+    tx.oncomplete=()=>resolve();
+    tx.onabort=()=>reject(tx.error);
+    if(state) store.put({revision,savedAt:new Date().toISOString(),state},key);
+    else {
+      const get=store.get(key);
+      get.onsuccess=()=>{if(get.result?.revision===revision)store.delete(key)};
+    }
+  });
+}
+async function recoveryList(scope){
+  const db=await recoveryStore();
+  return new Promise((resolve,reject)=>{
+    const items=[],tx=db.transaction("pending"),request=tx.objectStore("pending").openCursor(IDBKeyRange.bound(scope,scope+"\uffff"));
+    request.onsuccess=()=>{const c=request.result;if(c){if(c.key!==scope+recoveryPageId)items.push({...c.value,key:c.key});c.continue()}};
+    tx.oncomplete=()=>resolve(items);
+    tx.onabort=()=>reject(tx.error);
+  });
+}
+function RecoveryNotice({scope}){
+  const [items,setItems]=useState([]);
+  useEffect(()=>{let live=true;recoveryList(scope).then(rows=>{if(live)setItems(rows)}).catch(()=>{});return ()=>{live=false}},[scope]);
+  return items.map(item=><div role="alert" key={item.key} style={{padding:12,background:T.amberLt,marginBottom:10}}>
+    Unconfirmed save from {new Date(item.savedAt).toLocaleString()}. Another tab may still be saving. Compare the backup before restoring.
+    <Btn small onClick={()=>{
+      const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(item.state)],{type:"application/json"}));a.download="MaintForge-recovery-"+item.savedAt.replace(/:/g,"-")+".json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+    }}>Download backup</Btn>
+    <Btn small variant="secondary" onClick={async()=>{
+      if(!confirm("Remove this local recovery copy? This cannot be undone."))return;
+      try{await recoveryWrite(item.key,item.revision);setItems(rows=>rows.filter(r=>r.key!==item.key))}catch{alert("Could not remove the local copy.")}
+    }}>Remove copy</Btn>
+  </div>);
+}
+
+function PerformanceActivity({ state, compact=false, onExpand }) {
   const now = new Date();
   const currentFY = now.getMonth() >= 9 ? now.getFullYear()+1 : now.getFullYear();
   const [periodMode,setPeriodMode] = useState("fy");
@@ -10460,7 +10565,14 @@ function PerformanceActivity({ state }) {
   const [facility,setFacility] = useState("all");
   const includeLabor = spendingIncludesLabor(state.settings);
 
+  const [anchor,setAnchor]=useState(localPMDate);
+  const shift=(day,n)=>{const d=new Date(day+"T12:00:00");d.setDate(d.getDate()+n);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-")};
+  const monday=shift(anchor,-((new Date(anchor+"T12:00:00").getDay()+6)%7));
   const bounds = (()=>{
+    if(periodMode==="week"||periodMode==="day"){
+      const first=periodMode==="week"?monday:anchor;
+      return [new Date(first+"T00:00:00"),new Date(shift(first,periodMode==="week"?7:1)+"T00:00:00")];
+    }
     if(periodMode==="month") {
       const [y,m]=month.split("-").map(Number); return [new Date(y,m-1,1),new Date(y,m,1)];
     }
@@ -10494,7 +10606,7 @@ function PerformanceActivity({ state }) {
   const purchases=purchaseLines.length;
   const purchaseQty=purchaseLines.reduce((n,x)=>n+(+x.p.receivedQty||0),0);
   const purchaseSpend=purchaseLines.reduce((n,x)=>n+((+x.p.receivedQty||0)*(+x.p.unitCost||+x.p.cost||0)),0);
-  const label=periodMode==="month"?new Date(month+"-01T12:00:00").toLocaleDateString(undefined,{month:"long",year:"numeric"}):periodMode==="quarter"?`FY ${fy} · Q${quarter}`:periodMode==="custom"?`${customStart} – ${customEnd}`:periodMode==="lifetime"?"Lifetime":periodMode==="year"?`Calendar Year ${fy}`:`Fiscal Year ${fy}`;
+  const label=periodMode==="week"?monday+" – "+shift(monday,6):periodMode==="day"?anchor:periodMode==="month"?new Date(month+"-01T12:00:00").toLocaleDateString(undefined,{month:"long",year:"numeric"}):periodMode==="quarter"?`FY ${fy} · Q${quarter}`:periodMode==="custom"?`${customStart} – ${customEnd}`:periodMode==="lifetime"?"Lifetime":periodMode==="year"?`Calendar Year ${fy}`:`Fiscal Year ${fy}`;
   const locName=(id)=>state.locations?.find(l=>l.id===id)?.name||"All Facilities";
   const facilityLabel=facility==="all"?"All Facilities":locName(facility);
   const cards=[
@@ -10509,16 +10621,24 @@ function PerformanceActivity({ state }) {
   const topEq=Object.entries(completed.reduce((a,w)=>{const id=w.equipment||"Unknown";a[id]=(a[id]||0)+1;return a;},{})).sort((a,b)=>b[1]-a[1]).slice(0,8);
   return <div>
     <div style={{display:"flex",justifyContent:"space-between",gap:12,alignItems:"flex-start",flexWrap:"wrap",marginBottom:16}}><div><div style={{fontSize:20,fontWeight:800}}>Performance & Activity</div><div style={{fontSize:12,color:T.muted,marginTop:4}}>Evaluation-ready maintenance workload and spending for {facilityLabel}.</div></div><Btn onClick={printReport}>Print / PDF</Btn></div>
+    {compact&&<Btn small variant="secondary" onClick={onExpand}>Full performance report</Btn>}
     <Card style={{padding:14,marginBottom:16}}><div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"end"}}>
-      <label style={{fontSize:11,fontWeight:700}}>PERIOD<select style={{...sel,display:"block",marginTop:4,minWidth:150}} value={periodMode} onChange={e=>setPeriodMode(e.target.value)}><option value="month">Month</option><option value="quarter">Quarter</option><option value="fy">Fiscal Year</option><option value="year">Calendar Year</option><option value="lifetime">Lifetime</option><option value="custom">Custom</option></select></label>
+      <label style={{fontSize:11,fontWeight:700}}>PERIOD<select style={{...sel,display:"block",marginTop:4,minWidth:150}} value={periodMode} onChange={e=>setPeriodMode(e.target.value)}><option value="week">Week</option><option value="day">Day</option><option value="month">Month</option><option value="quarter">Quarter</option><option value="fy">Fiscal Year</option><option value="year">Calendar Year</option><option value="lifetime">Lifetime</option><option value="custom">Custom</option></select></label>
+      {["week","day"].includes(periodMode)&&<>
+        <Btn small variant="secondary" onClick={()=>setAnchor(shift(anchor,periodMode==="week"?-7:-1))}>← Previous</Btn>
+        <input aria-label="Selected date" style={{...inp,width:155}} type="date" value={anchor} onChange={e=>e.target.value&&setAnchor(e.target.value)}/>
+        <Btn small variant="secondary" onClick={()=>setAnchor(shift(anchor,periodMode==="week"?7:1))}>Next →</Btn>
+        <Btn small onClick={()=>setAnchor(localPMDate())}>{periodMode==="week"?"Current week":"Today"}</Btn>
+        {periodMode==="week"&&<Btn small variant="secondary" onClick={()=>setAnchor(shift(localPMDate(),-7))}>Previous week</Btn>}
+      </>}
       {periodMode==="month"&&<label style={{fontSize:11,fontWeight:700}}>MONTH<input style={{...inp,display:"block",marginTop:4}} type="month" value={month} onChange={e=>setMonth(e.target.value)}/></label>}
       {(periodMode==="fy"||periodMode==="quarter"||periodMode==="year")&&<label style={{fontSize:11,fontWeight:700}}>{periodMode==="year"?"CALENDAR YEAR":"FISCAL YEAR"}<input style={{...inp,display:"block",marginTop:4,width:110}} type="number" value={fy} onChange={e=>setFy(+e.target.value||currentFY)}/></label>}
       {periodMode==="quarter"&&<label style={{fontSize:11,fontWeight:700}}>QUARTER<select style={{...sel,display:"block",marginTop:4}} value={quarter} onChange={e=>setQuarter(+e.target.value)}>{[1,2,3,4].map(q=><option key={q} value={q}>Q{q}</option>)}</select></label>}
       {periodMode==="custom"&&<><label style={{fontSize:11,fontWeight:700}}>FROM<input style={{...inp,display:"block",marginTop:4}} type="date" value={customStart} onChange={e=>setCustomStart(e.target.value)}/></label><label style={{fontSize:11,fontWeight:700}}>TO<input style={{...inp,display:"block",marginTop:4}} type="date" value={customEnd} onChange={e=>setCustomEnd(e.target.value)}/></label></>}
       <label style={{fontSize:11,fontWeight:700}}>FACILITY<select style={{...sel,display:"block",marginTop:4,minWidth:190}} value={facility} onChange={e=>setFacility(e.target.value)}><option value="all">All Facilities</option>{(state.locations||[]).map(l=><option key={l.id} value={l.id}>{l.name||l.id}</option>)}</select></label>
     </div><div style={{fontSize:12,color:T.subtext,marginTop:10,fontWeight:700}}>{label}</div></Card>
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(165px,1fr))",gap:12,marginBottom:16}}>{cards.map(([k,v,i])=><Card key={k} style={{padding:"15px 16px"}}><div style={{fontSize:18}}>{i}</div><div style={{fontSize:24,fontWeight:800,marginTop:4}}>{v}</div><div style={{fontSize:11,color:T.muted,marginTop:3}}>{k}</div></Card>)}</div>
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(280px,1fr))",gap:16}}><Card><div style={{fontWeight:800,marginBottom:12}}>Spending & Parts</div>{[["Maintenance spending",moneyFmt(maintenanceSpend)],["Parts consumed value",moneyFmt(partsConsumedValue)],].map(([a,b])=><div key={a} style={{display:"flex",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${T.border}`,fontSize:12}}><span>{a}</span><b>{b}</b></div>)}</Card><Card><div style={{fontWeight:800,marginBottom:12}}>Most Active Equipment</div>{topEq.length?topEq.map(([id,count])=><div key={id} style={{display:"flex",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${T.border}`,fontSize:12}}><span><b>{id}</b> · {eqById[id]?.name||"Equipment"}</span><b>{count} WO{count===1?"":"s"}</b></div>):<div style={{fontSize:12,color:T.muted}}>No completed work orders in this period.</div>}</Card></div>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(165px,1fr))",gap:12,marginBottom:16}}>{(compact?cards.slice(0,5):cards).map(([k,v,i])=><Card key={k} style={{padding:"15px 16px"}}><div style={{fontSize:18}}>{i}</div><div style={{fontSize:24,fontWeight:800,marginTop:4}}>{v}</div><div style={{fontSize:11,color:T.muted,marginTop:3}}>{k}</div></Card>)}</div>
+    {!compact&&(<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(280px,1fr))",gap:16}}><Card><div style={{fontWeight:800,marginBottom:12}}>Spending & Parts</div>{[["Maintenance spending",moneyFmt(maintenanceSpend)],["Parts consumed value",moneyFmt(partsConsumedValue)],].map(([a,b])=><div key={a} style={{display:"flex",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${T.border}`,fontSize:12}}><span>{a}</span><b>{b}</b></div>)}</Card><Card><div style={{fontWeight:800,marginBottom:12}}>Most Active Equipment</div>{topEq.length?topEq.map(([id,count])=><div key={id} style={{display:"flex",justifyContent:"space-between",padding:"8px 0",borderBottom:`1px solid ${T.border}`,fontSize:12}}><span><b>{id}</b> · {eqById[id]?.name||"Equipment"}</span><b>{count} WO{count===1?"":"s"}</b></div>):<div style={{fontSize:12,color:T.muted}}>No completed work orders in this period.</div>}</Card></div>)}
   </div>;
 }
 
@@ -11111,6 +11231,9 @@ export default function App() {
   const [appSession, setAppSession] = useState(null);
   const activeSession = session || appSession;
   const activeUser = activeSession?.user || null;
+  const [localRisk,setLocalRisk]=useState(false);
+  const recoveryRevision=useRef(0);
+  const recoveryScope=JSON.stringify([activeSession?.user?.id,state.ownerUserId||state.organizationOwnerId||activeSession?.user?.id])+":";
   const [authLoading, setAuthLoading] = useState(true);
   const [authMode, setAuthMode] = useState("login");
   const [authEmail, setAuthEmail] = useState("");
@@ -11309,6 +11432,10 @@ export default function App() {
     if (ownerRecovery?.locked) { setSyncStatus("idle"); return; }
     if (state.inviteConnectionError) { setSyncStatus("idle"); return; }
 
+    const journalKey=recoveryScope+recoveryPageId;
+    const revision=recoveryPageId+"-"+(++recoveryRevision.current);
+    const journal=recoveryWrite(journalKey,revision,state);
+    journal.then(()=>setLocalRisk(false)).catch(()=>setLocalRisk(true));
     try {
       const pendingKey = `maintforgePending:${activeUser.id}`;
       const prior = localStorage.getItem(pendingKey);
@@ -11320,18 +11447,21 @@ export default function App() {
             const a=document.createElement("a"); a.href=url; a.download="MaintForge-unsynced-recovery.json"; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
           }
           localStorage.setItem(`maintforgeRecovery:${activeUser.id}`,prior);
+          localStorage.removeItem(pendingKey);
         }
+
       }
       const localState = normalizeMaintForgeSingleSite(state);
       localStorage.setItem("maintforgeState", JSON.stringify(localState));
       localStorage.setItem("maintforgeState:lastUserId", activeUser.id);
-      localStorage.setItem(`maintforgePending:${activeUser.id}`, JSON.stringify({savedAt:new Date().toISOString(),state:localState}));
+
     } catch(e) { console.error("Local safety save failed:", e); }
 
     // Always replace the queued snapshot with the newest state. This prevents a burst
     // of inspection/work-order reducer updates from producing several 8+ MB writes.
     queuedCloudSaveRef.current = {
       stateSnapshot: state,
+      journalKey,revision,journal,
       activeUserSnapshot: activeUser,
       appSessionSnapshot: appSession,
     };
@@ -11427,13 +11557,14 @@ export default function App() {
             );
           }
 
+          pending.journal?.then(()=>recoveryWrite(pending.journalKey,pending.revision)).catch(()=>{});
           setLastSaveError(null);
           setSyncStatus(queuedCloudSaveRef.current ? "saving" : "saved");
           try {
             if(!queuedCloudSaveRef.current) {
               localStorage.setItem("maintforgeState", JSON.stringify(ensureCurrentOrganizationAdmin(cloudState, pendingUser)));
               localStorage.setItem("maintforgeState:lastUserId", pendingUser.id);
-              localStorage.removeItem(`maintforgePending:${pendingUser.id}`);
+
             }
           } catch(e) {}
         }
@@ -12677,6 +12808,10 @@ export default function App() {
         </div>
         <LegacyDataRepairBanner state={state} dispatch={dispatch} />
         <PageErrorBoundary resetKey={tab} onReset={()=>setTab("dashboard")}>
+          <span hidden>MaintForge 2026.12.17-R1</span>
+          {dataLoaded&&activeSession?.user?.id&&<RecoveryNotice key={recoveryScope} scope={recoveryScope}/>}
+          {localRisk&&["saving","error"].includes(syncStatus)&&<div role="alert" style={{padding:12,background:T.redLt}}>Local recovery unavailable. Keep this tab open until cloud saving succeeds.</div>}
+          {String(tab).startsWith("reports_")&&<label style={{display:"block",marginBottom:16}}>Reports <select style={{...sel,maxWidth:300}} value={tab} onChange={e=>setTab(e.target.value)}>{NAV_REPORTS.map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label>}
           {pages[tab] || pages.dashboard}
         </PageErrorBoundary>
       </main>
