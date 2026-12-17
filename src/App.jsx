@@ -1,4 +1,4 @@
-// MaintForge 2026.12.17-R1 | Mobile recovery, PM and reporting
+// MaintForge 2026.12.17-R2 | Mobile recovery, PM and reporting
 import { useState, useReducer, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import React from "react";
@@ -2609,7 +2609,8 @@ const NAV = [
   { id:"equipment",  icon:"🚜", label:"Equipment" },
   { id:"inventory",  icon:"📋", label:"Equipment Inventory" },
   { id:"parts",      icon:"📦", label:"Parts / Lubricants Inventory" },
-  { id:"pm",         icon:"🔧", label:"Preventative Maint." },
+  { id:"pm",         icon:"🔧", label:"Preventive Maintenance" },
+  { id:"reports_pm_schedule", icon:"📅", label:"Preventive Maintenance Schedule" },
   { id:"usage",      icon:"📊", label:"Usage Tracking" },
   { id:"fuel",       icon:"⛽", label:"Fuel Tracking" },
   { id:"spending",   icon:"💰", label:"Spending & Costs" },
@@ -2619,7 +2620,7 @@ const NAV = [
 const NAV_REPORTS = [
   { id:"reports_deadline",    icon:"🚨", label:"Deadline Equipment" },
   { id:"reports_parts_inv",   icon:"📦", label:"Parts Inventory Report" },
-  { id:"reports_pm_schedule", icon:"📅", label:"PM Schedule Report" },
+
   { id:"reports_pm",          icon:"🔧", label:"PM Report" },
   { id:"reports_usage",       icon:"📊", label:"Usage Report" },
   { id:"reports_fuel",        icon:"⛽", label:"Fuel Report" },
@@ -2638,7 +2639,12 @@ function SlideMenu({ tab, setTab, open, onClose, onSettings, companyName, profil
   const [menuOrder, setMenuOrder] = useState(()=>{
     try {
       const saved = JSON.parse(localStorage.getItem("winmaint_menu_order") || "null");
-      if (Array.isArray(saved) && saved.length) return saved;
+      if (Array.isArray(saved) && saved.length) {
+        const next=saved.filter(k=>k!=="reports:reports_pm_schedule");
+        if(!next.includes("main:reports_pm_schedule")&&next.includes("main:pm"))
+          next.splice(next.indexOf("main:pm")+1,0,"main:reports_pm_schedule");
+        return next;
+      }
     } catch {}
     return defaultOrder;
   });
@@ -2814,7 +2820,59 @@ function mfPMOccurrenceKey(schedule) {
   return Number.isFinite(due)&&due>0 ? `${schedule.equipmentId}|${mode}|${due}` : null;
 }
 
-function Dashboard({ state, dispatch, setTab, onSettings }) {
+function dashboardOrder(ids,saved) {
+  const order=[...new Set((Array.isArray(saved)?saved:[]).filter(id=>ids.includes(id)))];
+  if(!order.length)return ids;
+  for(const id of ids)if(!order.includes(id)){
+    const prev=ids[ids.indexOf(id)-1];
+    order.splice(prev?order.indexOf(prev)+1:0,0,id);
+  }
+  return order;
+}
+function DashboardEditor({items,layout,onSave,onCancel}) {
+  const [draft,setDraft]=useState(layout);
+  const [drag,setDrag]=useState(null);
+  const list=useRef(null);
+  const order=dashboardOrder(Object.keys(items),draft.order);
+  const hidden=draft.hidden||[];
+  const move=(from,to)=>{
+    if(from===to||to<0||to>=order.length)return;
+    const next=[...order];
+    next.splice(to,0,...next.splice(from,1));
+    setDraft({...draft,order:next});
+  };
+  const at=y=>{
+    const rows=Array.from(list.current.children);
+    const i=rows.findIndex(row=>y<row.getBoundingClientRect().bottom);
+    return i===-1?rows.length-1:i;
+  };
+  return <div style={{maxWidth:580,margin:"0 auto 22px",padding:16,background:T.card,border:"1px solid "+T.border,borderRadius:12}}>
+    <strong>Edit Dashboard</strong>
+    <p style={{fontSize:13,color:T.subtext}}>Drag the grips to reorder sections. Check the ones you want to see on this device.</p>
+    <div ref={list}>
+      {order.map((id,i)=><div key={id} style={{display:"flex",alignItems:"center",gap:10,padding:"4px 8px",borderRadius:8,background:drag?.id===id?T.accentLt:T.card,boxShadow:drag?.to===i&&drag.id!==id?(drag.from<i?"inset 0 -3px ":"inset 0 3px ")+T.accent:"none"}}>
+        <button type="button" aria-label={"Move "+items[id].title} title="Drag or use the up and down arrow keys"
+          style={{touchAction:"none",userSelect:"none",fontSize:24,width:44,height:44,background:T.grayLt,color:T.subtext,border:0,borderRadius:8,cursor:drag?"grabbing":"grab"}}
+          onPointerDown={e=>{if(!e.isPrimary||e.button!==0)return;e.currentTarget.setPointerCapture(e.pointerId);setDrag({id,from:i,to:i,pointer:e.pointerId})}}
+          onPointerMove={e=>{if(drag?.pointer!==e.pointerId)return;const to=at(e.clientY);if(to!==drag.to)setDrag({...drag,to})}}
+          onPointerUp={e=>{if(drag?.pointer===e.pointerId){move(i,at(e.clientY));setDrag(null)}}}
+          onPointerCancel={()=>setDrag(null)} onLostPointerCapture={()=>setDrag(null)}
+          onKeyDown={e=>{if(["ArrowUp","ArrowDown"].includes(e.key)){e.preventDefault();move(i,i+(e.key==="ArrowUp"?-1:1))}}}>⠿</button>
+        <label style={{display:"flex",alignItems:"center",gap:10,flex:1,minHeight:44,fontSize:14,fontWeight:700}}>
+          <input type="checkbox" style={{width:18,height:18,accentColor:T.accent}} checked={!hidden.includes(id)}
+            onChange={e=>setDraft({...draft,hidden:e.target.checked?hidden.filter(x=>x!==id):[...hidden,id]})}/>
+          {items[id].title}
+        </label>
+      </div>)}
+    </div>
+    <div style={{display:"flex",flexWrap:"wrap",gap:8,marginTop:16}}>
+      <Btn variant="secondary" onClick={()=>setDraft({})}>Reset to default</Btn>
+      <Btn variant="secondary" onClick={onCancel}>Cancel</Btn>
+      <Btn onClick={()=>onSave({...draft,order})}>Save dashboard</Btn>
+    </div>
+  </div>;
+}
+function Dashboard({ state, dispatch, setTab, onSettings, preferenceKey="maintforge.dashboard.v2" }) {
   const wos = state.workOrders || [];
   const eqs = state.equipment || [];
   const parts = state.parts || [];
@@ -2884,45 +2942,92 @@ function Dashboard({ state, dispatch, setTab, onSettings }) {
     if(a.intent) try { sessionStorage.setItem("mf-new-wo-intent",a.intent); } catch {}
     go(a.tab);
   };
-  return <div style={{maxWidth:1180,margin:"0 auto",paddingBottom:30}}>
-    <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end",gap:12,marginBottom:18,flexWrap:"wrap"}}>
-      <div><div style={{fontSize:12,color:T.muted,marginTop:4}}>What needs attention and what you use most.</div></div>
-      {onSettings && <Btn variant="secondary" small onClick={onSettings}>Settings</Btn>}
+  const [editing,setEditing]=useState(false);
+  const [layout,setLayout]=useState(()=>{
+    try{
+      const saved=JSON.parse(localStorage.getItem(preferenceKey));
+      return {order:saved?.order,hidden:Array.isArray(saved?.hidden)?saved.hidden:[]};
+    }catch{return {}}
+  });
+  const saveLayout=next=>{
+    try{localStorage.setItem(preferenceKey,JSON.stringify(next))}
+    catch{alert("Dashboard preferences could not be saved. Check browser storage and try again.");return}
+    setLayout(next);setEditing(false);
+  };
+  const tanks=fuelContainers.map(tank=>{
+    const r=latestFuelReading(state,tank.id);
+    const gallons=Number(r?.gallons);
+    const known=r&&r.gallons!=null&&r.gallons!==""&&Number.isFinite(gallons);
+    const pct=known&&Number(tank.capacity)>0?fuelPercent(tank,gallons):null;
+    const [color,bg]=pct==null?[T.muted,T.grayLt]:pct<=25?[T.red,T.redLt]:pct<75?[T.amber,T.amberLt]:[T.green,T.greenLt];
+    const amount=known?gallons.toLocaleString()+" gal":"No reading";
+    return {id:tank.id,label:tank.name||tank.fuelType||"Fuel Tank",tab:"fuel",color,bg,
+      value:pct==null?(known?amount:"—"):Math.round(pct)+"%",
+      hint:[tank.name?tank.fuelType:null,pct==null?(known?"Capacity unset":amount):amount+" / "+Number(tank.capacity).toLocaleString()+" gal"].filter(Boolean).join(" · ")};
+  });
+  const cardRow=(title,cards)=><>
+    <div style={{fontSize:12,fontWeight:900,color:T.subtext,textTransform:"uppercase",letterSpacing:.8,marginBottom:8}}>{title}</div>
+    <div className="mf-metrics">
+      {cards.map(c=><button key={c.id??c.label} onClick={()=>go(c.tab)} style={{minWidth:0,overflowWrap:"anywhere",textAlign:"left",padding:"15px 16px",border:`1px solid ${c.color}33`,borderTop:`3px solid ${c.color}`,borderRadius:12,background:c.bg,cursor:"pointer",boxShadow:"0 1px 2px rgba(0,0,0,.03)"}}><div style={{fontSize:26,fontWeight:900,color:c.color,lineHeight:1}}>{c.value}</div><div style={{fontSize:13,fontWeight:800,color:T.text,marginTop:7}}>{c.label}</div><div style={{fontSize:11,color:T.subtext,marginTop:3}}>{c.hint}</div></button>)}
     </div>
-
-    <div style={{fontSize:12,fontWeight:900,color:T.subtext,textTransform:"uppercase",letterSpacing:.8,margin:"0 0 8px"}}>Needs Attention</div>
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(175px,1fr))",gap:10,marginBottom:22}}>
-      {attention.map(c=><button key={c.label} onClick={()=>go(c.tab)} style={{textAlign:"left",padding:"15px 16px",border:`1px solid ${c.color}33`,borderTop:`3px solid ${c.color}`,borderRadius:12,background:c.bg,cursor:"pointer",boxShadow:"0 1px 2px rgba(0,0,0,.03)"}}><div style={{fontSize:26,fontWeight:900,color:c.color,lineHeight:1}}>{c.value}</div><div style={{fontSize:13,fontWeight:800,color:T.text,marginTop:7}}>{c.label}</div><div style={{fontSize:11,color:T.subtext,marginTop:3}}>{c.hint}</div></button>)}
-    </div>
-
+  </>;
+  const items={
+    attention:{title:"Needs Attention",view:cardRow("Needs Attention",attention)},
+    ...(tanks.length?{fuel:{title:"Fuel Tanks",view:cardRow("Fuel Tanks",tanks)}}:{}),
+    actions:{title:"Quick Actions",view:<>
     <div style={{fontSize:12,fontWeight:900,color:T.subtext,textTransform:"uppercase",letterSpacing:.8,margin:"0 0 8px"}}>Quick Actions</div>
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(145px,1fr))",gap:9,marginBottom:24}}>
-      {actions.map((a,i)=><button key={a.label} onClick={()=>actionClick(a)} style={{minHeight:48,padding:"10px 12px",border:`1px solid ${i<3 ? T.accent : T.border}`,borderRadius:10,background:i<3 ? T.accentLt : T.card,color:i<3 ? T.accent : T.text,fontWeight:800,fontSize:12,cursor:"pointer",boxShadow:i<3?"0 1px 3px rgba(0,82,204,.08)":"none"}}>{a.label}</button>)}
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(145px,1fr))",gap:9,marginBottom:0}}>
+      {actions.filter(a=>a.tab!=="fuel"||(tanks.length&&!(layout.hidden||[]).includes("fuel"))).map((a,i)=><button key={a.label} onClick={()=>actionClick(a)} style={{minHeight:48,padding:"10px 12px",border:`1px solid ${i<3 ? T.accent : T.border}`,borderRadius:10,background:i<3 ? T.accentLt : T.card,color:i<3 ? T.accent : T.text,fontWeight:800,fontSize:12,cursor:"pointer",boxShadow:i<3?"0 1px 3px rgba(0,82,204,.08)":"none"}}>{a.label}</button>)}
     </div>
-
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:14,marginBottom:14}}>
+    </>},
+    spending:{title:"Spending Snapshot",half:true,view:(
       <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,marginBottom:12}}><div><div style={{fontSize:15,fontWeight:900}}>Fuel Tanks</div><div style={{fontSize:11,color:T.muted,marginTop:2}}>Current fuel levels</div></div><button onClick={()=>go("fuel")} style={{border:0,background:"none",color:T.accent,fontSize:11,fontWeight:800,cursor:"pointer"}}>Fuel Tracking</button></div>
-        {!fuelContainers.length ? <div style={{padding:"18px 0",fontSize:12,color:T.muted}}>No fuel tanks have been created.</div> : <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,165px),1fr))",gap:10}}>{fuelContainers.map(c=>{ const r=latestFuelReading(state,c.id); const gallons=+(r?.gallons||0); const pct=r?fuelPercent(c,gallons):0; const levelColor=!r?T.muted:pct<=25?T.red:pct<75?T.amber:T.green; return <button key={c.id} onClick={()=>go("fuel")} style={{width:"100%",textAlign:"left",border:`1px solid ${levelColor}33`,borderTop:`3px solid ${levelColor}`,borderRadius:12,background:levelColor+"0d",padding:"15px 16px",cursor:"pointer"}}><div style={{display:"flex",justifyContent:"space-between",gap:10,alignItems:"baseline"}}><div style={{fontSize:12,fontWeight:900,color:T.text}}>{c.name || c.fuelType || "Fuel Tank"}</div><div style={{fontSize:r?26:12,fontWeight:900,color:levelColor}}>{r?pct.toFixed(0)+"%":"No reading"}</div></div><div style={{display:"flex",justifyContent:"space-between",gap:10,marginTop:5,fontSize:11,color:T.subtext}}><span>{c.fuelType || "Fuel"}</span><span style={{fontWeight:800}}>{r?Math.round(gallons).toLocaleString()+" gal":"—"}{+c.capacity?` / ${(+c.capacity).toLocaleString()} gal`:""}</span></div><div style={{height:5,borderRadius:999,background:T.grayLt,overflow:"hidden",marginTop:8}}><div style={{height:"100%",width:`${Math.max(0,Math.min(100,pct))}%`,background:levelColor,borderRadius:999}} /></div></button>})}</div>}
-      </div>
-      <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10,marginBottom:14,flexWrap:"wrap"}}><div><div style={{fontSize:15,fontWeight:900}}>Spending Snapshot</div><div style={{fontSize:11,color:T.muted,marginTop:2}}>Maintenance spending at a glance</div></div><div style={{display:"flex",gap:4,background:T.grayLt,padding:3,borderRadius:9}}>{[["month","Monthly"],["quarter","Quarterly"],["year","Yearly"],["fy","Fiscal Year"]].map(([v,l])=><button key={v} onClick={()=>setSpendPeriod(v)} style={{border:0,borderRadius:7,padding:"6px 8px",background:spendPeriod===v?T.card:"transparent",color:spendPeriod===v?T.accent:T.subtext,fontSize:10,fontWeight:900,cursor:"pointer",boxShadow:spendPeriod===v?"0 1px 2px rgba(0,0,0,.08)":"none"}}>{l}</button>)}</div></div>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10,flexWrap:"wrap",marginBottom:14,flexWrap:"wrap"}}><div><div style={{fontSize:15,fontWeight:900}}>Spending Snapshot</div><div style={{fontSize:11,color:T.muted,marginTop:2}}>Maintenance spending at a glance</div></div><div style={{display:"flex",gap:4,flexWrap:"wrap",background:T.grayLt,padding:3,borderRadius:9}}>{[["month","Monthly"],["quarter","Quarterly"],["year","Yearly"],["fy","Fiscal Year"]].map(([v,l])=><button key={v} onClick={()=>setSpendPeriod(v)} style={{border:0,borderRadius:7,padding:"6px 8px",background:spendPeriod===v?T.card:"transparent",color:spendPeriod===v?T.accent:T.subtext,fontSize:10,fontWeight:900,cursor:"pointer",boxShadow:spendPeriod===v?"0 1px 2px rgba(0,0,0,.08)":"none"}}>{l}</button>)}</div></div>
         <div style={{fontSize:11,fontWeight:800,color:T.subtext}}>{spendingLabel}</div><div style={{fontSize:30,fontWeight:950,color:T.text,letterSpacing:-1,marginTop:3}}>{moneyFmt(spendingTotal)}</div><div style={{fontSize:10,color:T.muted,marginTop:2}}>{spendingWOs.length} work order{spendingWOs.length===1?"":"s"}</div>
         <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:7,marginTop:14}}>{[["Parts",spendingBreakdown.parts,T.accent],["Labor",spendingBreakdown.labor,T.green],["Outside",spendingBreakdown.services,T.amber]].map(([label,value,color])=><div key={label} style={{padding:"9px 7px",borderRadius:9,background:T.grayLt,minWidth:0}}><div style={{fontSize:9,fontWeight:900,color,textTransform:"uppercase",letterSpacing:.4}}>{label}</div><div style={{fontSize:11,fontWeight:900,color:T.text,marginTop:4,overflow:"hidden",textOverflow:"ellipsis"}}>{moneyFmt(value)}</div></div>)}</div>
         <button onClick={()=>go("spending")} style={{border:0,background:"none",color:T.accent,fontSize:11,fontWeight:800,cursor:"pointer",padding:0,marginTop:13}}>View Spending & Costs →</button>
       </div>
-    </div>
-
+    )},
+    performance:{title:"Performance & Activity",view:(
     <PerformanceActivity state={state} compact onExpand={()=>go("performance")}/>
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(300px,1fr))",gap:14}}>
+    )},
+    upcoming:{title:"Upcoming Maintenance",half:true,view:(
       <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}><div style={{fontSize:15,fontWeight:900}}>Upcoming Maintenance</div><button onClick={()=>go("pm")} style={{border:0,background:"none",color:T.accent,fontSize:11,fontWeight:800,cursor:"pointer"}}>View all</button></div>
         {!upcoming.length ? <div style={{padding:"20px 0",fontSize:12,color:T.muted}}>Nothing scheduled soon.</div> : upcoming.map((x,i)=><div key={`${x._kind}-${x.id||i}`} style={{padding:"10px 0",borderTop:i?`1px solid ${T.border}`:"none",display:"flex",justifyContent:"space-between",gap:12}}><div><div style={{fontSize:12,fontWeight:800,color:T.text}}>{equipmentName(x.equipmentId || x.equipment)}</div><div style={{fontSize:11,color:T.muted,marginTop:2}}>{x._kind} • {x.taskName || x.name || x.title || "Scheduled maintenance"}</div></div><div style={{fontSize:11,fontWeight:800,color:T.subtext,whiteSpace:"nowrap"}}>{x.nextDueDate}</div></div>)}
       </div>
+    )},
+    recent:{title:"Recent Activity",half:true,view:(
       <div style={{border:`1px solid ${T.border}`,borderRadius:14,background:T.card,padding:16}}>
         <div style={{fontSize:15,fontWeight:900,marginBottom:10}}>Recent Activity</div>
         {!recentActivity.length ? <div style={{padding:"20px 0",fontSize:12,color:T.muted}}>Activity will appear here as you use MaintForge.</div> : recentActivity.map((n,i)=><div key={n.id||i} style={{padding:"10px 0",borderTop:i?`1px solid ${T.border}`:"none"}}><div style={{fontSize:12,color:T.text,lineHeight:1.4}}>{n.msg || n.message || n.title || "MaintForge activity"}</div><div style={{fontSize:10,color:T.muted,marginTop:3}}>{n.createdAt || n.time || ""}</div></div>)}
       </div>
+    )}
+  };
+  const visible=dashboardOrder(Object.keys(items),layout.order).filter(id=>!layout.hidden?.includes(id));
+  return <div style={{maxWidth:1180,margin:"0 auto",paddingBottom:30,containerType:"inline-size"}}>
+    <style>{`
+      .mf-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+      .mf-dashboard-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 14px}
+      .mf-dashboard-layout>section{min-width:0;grid-column:1/-1}
+      .mf-dashboard-layout>section.mf-half{grid-column:span 1}
+      @container (max-width:740px){.mf-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+      @container (max-width:620px){.mf-dashboard-layout>section.mf-half{grid-column:1/-1}}
+      @container (max-width:290px){.mf-metrics{grid-template-columns:1fr}}
+    `}</style>
+    <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginBottom:16,flexWrap:"wrap"}}>
+      {!editing&&<Btn variant="secondary" small onClick={()=>setEditing(true)}>Edit Dashboard</Btn>}
+      {onSettings && <Btn variant="secondary" small onClick={onSettings}>Settings</Btn>}
+    </div>
+    {editing&&<DashboardEditor items={items} layout={layout} onCancel={()=>setEditing(false)} onSave={saveLayout}/>}
+    {!visible.length&&!editing&&<p>Choose Edit Dashboard to show sections.</p>}
+    <div className="mf-dashboard-layout">
+      {visible.map((id,i)=>{
+        let start=i;
+        while(start>0&&items[visible[start-1]].half)start--;
+        const half=items[id].half&&((i-start)%2===1||items[visible[i+1]]?.half);
+        return <section key={id} aria-label={items[id].title} className={half?"mf-half":""}>{items[id].view}</section>;
+      })}
     </div>
   </div>;
 }
@@ -7080,9 +7185,9 @@ function pmScheduleReportHTML(state) {
     }).join("");
     return `<tr><td><b>${h(eq.id||"")}</b></td><td>${h(eq.name||eq.nomenclature||"Equipment")}</td>${cells}</tr>`;
   }).join("");
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Preventative Maintenance Schedule</title><style>
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Preventive Maintenance Schedule</title><style>
   *{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#172033;margin:24px;font-size:11px}h1{font-size:22px;margin:8px 0}.company{font-size:14px;font-weight:bold}.meta,.note{color:#475569;line-height:1.5;margin:10px 0}table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #94a3b8;padding:7px 6px;overflow-wrap:anywhere;vertical-align:top}th{background:#e2e8f0;font-size:10px}.last{background:#dbeafe}.next{background:#dcfce7}tbody tr:nth-child(even){background:#f8fafc}.number{text-align:right;font-variant-numeric:tabular-nums}.date{text-align:center}small{display:block;font-size:8px;color:#475569;margin-top:3px}thead{display:table-header-group}tr{break-inside:avoid}button{padding:10px 16px;margin-right:8px;cursor:pointer}.actions{margin:16px 0}@page{size:letter landscape;margin:.35in}@media print{body{margin:0;font-size:9px}.actions{display:none}th,td{padding:5px 4px}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
-  </style></head><body><div class="company">${h(state.settings?.companyName||"MaintForge")}</div><h1>Preventative Maintenance Schedule</h1><div class="meta">${h(state.settings?.siteName||"")} · Generated ${h(new Date().toLocaleString())} · ${equipment.length} equipment</div><div class="note">Last service is based on recorded service history and baselines. Next service is the earliest assigned date, hours and mileage; any trigger can become due first and values may come from different tasks. Manual values are marked. A dash means no recorded value—not that maintenance is unnecessary.</div><table><colgroup><col style="width:10%"><col style="width:24%"><col span="6" style="width:11%"></colgroup><thead><tr><th rowspan="2">Equipment #</th><th rowspan="2">Equipment Name</th><th colspan="3" class="last">Last Service</th><th colspan="3" class="next">Next Service</th></tr><tr><th>Date</th><th>Hours</th><th>Mileage</th><th>Date</th><th>Hours</th><th>Mileage</th></tr></thead><tbody>${rows||'<tr><td colspan="8">No equipment recorded.</td></tr>'}</tbody></table><div class="actions"><button onclick="window.print()">Print / Save PDF</button><button onclick="window.close()">Close</button></div></body></html>`;
+  </style></head><body><div class="company">${h(state.settings?.companyName||"MaintForge")}</div><h1>Preventive Maintenance Schedule</h1><div class="meta">${h(state.settings?.siteName||"")} · Generated ${h(new Date().toLocaleString())} · ${equipment.length} equipment</div><div class="note">Last service is based on recorded service history and baselines. Next service is the earliest assigned date, hours and mileage; any trigger can become due first and values may come from different tasks. Manual values are marked. A dash means no recorded value—not that maintenance is unnecessary.</div><table><colgroup><col style="width:10%"><col style="width:24%"><col span="6" style="width:11%"></colgroup><thead><tr><th rowspan="2">Equipment #</th><th rowspan="2">Equipment Name</th><th colspan="3" class="last">Last Service</th><th colspan="3" class="next">Next Service</th></tr><tr><th>Date</th><th>Hours</th><th>Mileage</th><th>Date</th><th>Hours</th><th>Mileage</th></tr></thead><tbody>${rows||'<tr><td colspan="8">No equipment recorded.</td></tr>'}</tbody></table><div class="actions"><button onclick="window.print()">Print / Save PDF</button><button onclick="window.close()">Close</button></div></body></html>`;
 }
 function printPMSchedule(state) {
   const html=pmScheduleReportHTML(state);
@@ -7152,7 +7257,7 @@ function EquipmentPMSchedule({state,dispatch,readOnly=false}) {
   };
   return <Card style={{marginBottom:20}}>
     <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
-      <div><h3 style={{margin:0,fontSize:16}}>Preventative Maintenance Schedule</h3><div style={{fontSize:11,color:T.muted,marginTop:4}}>{(state.equipment||[]).length} equipment · Last and next service</div></div>
+      <div><h3 style={{margin:0,fontSize:16}}>Preventive Maintenance Schedule</h3><div style={{fontSize:11,color:T.muted,marginTop:4}}>{(state.equipment||[]).length} equipment · Last and next service</div></div>
       <div style={{display:"flex",gap:8,flexWrap:"wrap"}}><Btn variant="secondary" onClick={()=>printPMSchedule(state)}>Print Full Schedule / PDF</Btn>
       <button type="button" aria-expanded={!collapsed} aria-controls="equipment-pm-schedule-grid" onClick={()=>setCollapsed(v=>!v)} style={{padding:"8px 12px",border:`1px solid ${T.border}`,borderRadius:7,background:T.grayLt,color:T.text,cursor:"pointer",fontWeight:700}}>{collapsed?"＋ Expand":"− Minimize"}</button></div>
     </div>
@@ -10647,7 +10752,7 @@ const PAGE_TITLES = {
   workorders:       "Work Orders",
   equipment:        "Equipment",
   parts:            "Parts / Lubricants Inventory",
-  pm:               "Preventative Maintenance",
+  pm:               "Preventive Maintenance",
   usage:            "Usage Tracking",
   fuel:             "Fuel Tracking",
   spending:         "Spending & Costs",
@@ -10655,7 +10760,7 @@ const PAGE_TITLES = {
   inventory:        "Equipment Inventory List",
   reports_deadline: "Deadline Equipment Report",
   reports_parts_inv:"Parts Inventory Report",
-  reports_pm_schedule: "Preventative Maintenance Schedule Report",
+  reports_pm_schedule: "Preventive Maintenance Schedule",
   reports_pm:       "PM Reports",
   reports_usage:    "Usage Report",
   reports_fuel:     "Fuel Report",
@@ -11890,7 +11995,7 @@ export default function App() {
   const displayName = profile.firstName ? `${profile.firstName} ${profile.lastName}` : "J. Martinez";
 
   const pages = {
-    dashboard:        <Dashboard        state={visibleState} dispatch={dispatch} setTab={setTab} onSettings={()=>setShowSettings(true)} />,
+    dashboard:        <Dashboard key={recoveryScope} preferenceKey={"maintforge.dashboard.v2:"+recoveryScope}        state={visibleState} dispatch={dispatch} setTab={setTab} onSettings={()=>setShowSettings(true)} />,
     workorders:       <WorkOrders       state={visibleState} dispatch={dispatch} woSettings={state.woSettings} initialWORequest={pendingWORequest} onConsumeWORequest={()=>setPendingWORequest(null)} />,
     inspections:      <Inspections      state={visibleState} dispatch={dispatch} />,
     equipment:        <Equipment        state={visibleState} dispatch={dispatch} onCreateAttachmentWO={(request)=>{ setPendingWORequest(request); setTab("workorders"); }} />,
@@ -12808,10 +12913,10 @@ export default function App() {
         </div>
         <LegacyDataRepairBanner state={state} dispatch={dispatch} />
         <PageErrorBoundary resetKey={tab} onReset={()=>setTab("dashboard")}>
-          <span hidden>MaintForge 2026.12.17-R1</span>
+          <span hidden>MaintForge 2026.12.17-R2</span>
           {dataLoaded&&activeSession?.user?.id&&<RecoveryNotice key={recoveryScope} scope={recoveryScope}/>}
           {localRisk&&["saving","error"].includes(syncStatus)&&<div role="alert" style={{padding:12,background:T.redLt}}>Local recovery unavailable. Keep this tab open until cloud saving succeeds.</div>}
-          {String(tab).startsWith("reports_")&&<label style={{display:"block",marginBottom:16}}>Reports <select style={{...sel,maxWidth:300}} value={tab} onChange={e=>setTab(e.target.value)}>{NAV_REPORTS.map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label>}
+          {NAV_REPORTS.some(r=>r.id===tab)&&<label style={{display:"block",marginBottom:16}}>Reports <select style={{...sel,maxWidth:300}} value={tab} onChange={e=>setTab(e.target.value)}>{NAV_REPORTS.map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label>}
           {pages[tab] || pages.dashboard}
         </PageErrorBoundary>
       </main>
