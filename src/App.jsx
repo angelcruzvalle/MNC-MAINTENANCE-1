@@ -1,4 +1,4 @@
-// MaintForge 2026.12.29-R2 | Equipment status board, safe closeout and print parity
+// MaintForge 2026.12.29-R1 | Weekly usage spreadsheet and PM cell saving
 import { useState, useReducer, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import React from "react";
@@ -145,7 +145,7 @@ const handleUnitSelectChange = (value, currentValue, setValue) => {
   setValue(value);
 };
 
-const WORK_ORDER_STATUS_OPTIONS = ["Open", "Pending Diagnosis", "Pending Parts", "Pending Repair", "In Progress", "Ready for Final Inspection", "Completed"];
+const WORK_ORDER_STATUS_OPTIONS = ["Open", "In Progress", "Completed"];
 
 const DEFAULT_PART_CATEGORIES = [
   "Spark Plug", "Belt", "Blade", "Filter", "Oil Filter", "Water Separator", "Fuel Filter",
@@ -1466,121 +1466,18 @@ function syncCompletedServiceBaseline(equipment, wo, preserveManual=false) {
   return equipment.map(eq => ({ ...updateAsset(eq), ...(Array.isArray(eq.attachments) ? {attachments:eq.attachments.map(updateAsset)} : {}) }));
 }
 
-// A shared model keeps readiness, work progress, closeout and print snapshots consistent.
-function maintenanceModel(state={}, asOf) {
-  const now=new Date();
-  asOf=asOf||`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,"0")}-${String(now.getDate()).padStart(2,"0")}`;
-  const green="Fully Operational",amber="Operational with Deficiencies",red="Out of Service / Deadline";
-  const conditions=[green,amber,red];
-  const normalize=value=>/out of service|deadline/i.test(String(value))?red:value===amber?amber:green;
-  const rank=value=>conditions.indexOf(normalize(value));
-  const worst=values=>conditions[Math.max(0,...values.map(rank))];
-  const stage=wo=>({"Awaiting Parts":"Pending Parts","Pending Diagnostic":"Pending Diagnosis","Closed":"Completed"}[wo?.status]||wo?.status||"Open");
-  const closed=wo=>["Completed","Cancelled","Canceled"].includes(stage(wo));
-  const label=wo=>stage(wo)==="Completed"?"Closed":stage(wo);
-  const assets=(state.equipment||[]).flatMap(eq=>[eq,...(eq.attachments||[]).map(at=>({...at,parentId:eq.id}))]);
-  const asset=id=>assets.find(eq=>String(eq.id)===String(id));
-  const idOf=wo=>String(wo?.equipment??wo?.equipmentId??"");
-  const fault=wo=>(wo?.woType||wo?.type||"Repair")==="Repair"||wo?.conditionFault===true||(wo?.inspectionStepResults||[]).some(r=>/^fail(?:ed)?$/i.test(r.result||""));
-  const openFaults=(id,exclude)=>(state.workOrders||[]).filter(w=>idOf(w)===String(id)&&String(w.id)!==String(exclude??"")&&!closed(w)&&!w.historicalImport&&fault(w));
-  const severity=w=>worst([w.faultCondition||w.equipmentStatus,amber]);
-  const condition=id=>worst([asset(id)?.status,...openFaults(id).map(severity)]);
-  const orderCondition=wo=>closed(wo)?normalize(wo.finalEquipmentCondition||wo.equipmentStatus):worst([condition(idOf(wo)),fault(wo)?amber:green]);
-  const validDate=raw=>{const v=String(raw||"").slice(0,10);return /^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v))&&new Date(v+"T12:00:00Z").toISOString().slice(0,10)===v;};
-  const age=(start,end=asOf)=>validDate(start)&&validDate(end)?Math.max(0,Math.floor((Date.parse(String(end).slice(0,10)+"T12:00:00Z")-Date.parse(String(start).slice(0,10)+"T12:00:00Z"))/86400000)):null;
-  const closureCondition=(wo,requested)=>worst([requested,...openFaults(idOf(wo),wo.id).map(severity)]);
-  const defaultCondition=wo=>fault(wo)?worst([condition(idOf(wo)),amber]):condition(idOf(wo));
-  const reconcile=(raw,previous,finalize=false)=>{
-    let wo={...raw,status:stage(raw)};
-    const id=idOf(wo),eq=asset(id),wasClosed=previous&&closed(previous),isClosed=closed(wo);
-    const closing=isClosed&&!wasClosed,reopening=wasClosed&&!isClosed;
-    if(!previous&&!wo.historicalImport&&(wo.woType||"Repair")==="Repair"&&wo.status==="Open")wo.status="Pending Diagnosis";
-    if(!isClosed&&fault(wo))wo.faultCondition=worst([wo.conditionChangeRequested?wo.equipmentStatus:(wo.faultCondition||previous?.faultCondition||previous?.equipmentStatus||wo.equipmentStatus),amber]);
-    // Editing a historical closed record must not change today's equipment readiness.
-    const changeAsset=!wo.historicalImport&&!(wasClosed&&isClosed);
-    let desired=normalize(wo.equipmentStatus||eq?.status);
-    if(changeAsset){
-      const explicit=wo.conditionChangeRequested||wo.finalConditionConfirmed||(!previous&&normalize(wo.equipmentStatus)===red)||(previous&&normalize(wo.equipmentStatus)!==normalize(previous.equipmentStatus));
-      desired=closing?closureCondition(wo,wo.finalConditionConfirmed?wo.equipmentStatus:condition(id)):
-        worst([explicit?desired:condition(id),fault(wo)?amber:green,...openFaults(id,wo.id).map(severity)]);
-    } else desired=normalize(wo.finalEquipmentCondition||wo.equipmentStatus||previous?.equipmentStatus);
-    wo.equipmentStatus=desired;
-    if(!previous||["status","equipmentStatus","waitingParts","partsETA","estimatedCompletion","statusNote"].some(key=>String(previous[key]??"")!==String(wo[key]??""))){wo.statusChangedAt=new Date().toISOString();wo.statusUpdatedOn=asOf;}
-    if(reopening){for(const key of ["completed","completedDate","finalEquipmentCondition","finalConditionConfirmed","daysOutOfService"])delete wo[key];}
-    if(closing){
-      const date=String(wo.completed||wo.completedDate||asOf).slice(0,10);
-      wo={...wo,completed:date,completedDate:date,finalEquipmentCondition:desired};
-      const since=eq?.outOfServiceSince||previous?.outOfServiceSince;
-      if(since){wo.outOfServiceSince=since;wo.daysOutOfService=age(since,date);}
-    }
-    if(finalize)delete wo.conditionChangeRequested;
-    // Only the affected asset changes. Attachments never silently deadline their parent.
-    const update=record=>{
-      if(String(record.id)!==id||!changeAsset)return record;
-      const next={...record,status:desired};
-      if(desired===red&&!record.outOfServiceSince)next.outOfServiceSince=asOf;
-      if(desired!==red&&record.outOfServiceSince){next.lastOutOfServiceSince=record.outOfServiceSince;next.lastReturnedToService=closing?wo.completed:asOf;delete next.outOfServiceSince;}
-      return next;
-    };
-    const equipment=(state.equipment||[]).map(eq=>({...update(eq),...(eq.attachments?{attachments:eq.attachments.map(update)}:{})}));
-    return {wo,equipment};
-  };
-  const fields=wo=>{
-    const done=closed(wo),end=done?(wo.completed||wo.completedDate):asOf;
-    const values={"Maintenance Status":label(wo),...(!done&&wo.faultCondition?{"This Fault Condition":wo.faultCondition}:{}),[done?"Final Equipment Condition":"Current Equipment Condition"]:orderCondition(wo),"Awaiting Parts":wo.waitingParts,"Parts ETA":wo.partsETA,"Estimated Completion":wo.estimatedCompletion,"Latest Status Note":wo.statusNote,"Status Updated":wo.statusUpdatedOn,[done?"Days Open at Closeout":"Days Open"]:age(wo.created,end)};
-    const since=done?wo.outOfServiceSince:asset(idOf(wo))?.outOfServiceSince;
-    if(since)values[done?"Out-of-Service Days at Closeout":"Current Out-of-Service Days"]=done?(wo.daysOutOfService??age(since,end)):age(since);
-    if(done){values["Completion Date"]=wo.completed||wo.completedDate;}
-    return Object.fromEntries(Object.entries(values).filter(([,v])=>v!==null&&v!==undefined&&String(v).trim()!==""));
-  };
-  return {asOf,green,amber,red,conditions,normalize,rank,worst,stage,label,closed,assets,asset,idOf,fault,openFaults,condition,orderCondition,validDate,age,closureCondition,defaultCondition,reconcile,fields};
-}
-function maintenanceStatusPrintHtml(state,wo) {
-  const h=value=>String(value??"").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
-  return `<section class="section"><div class="section-title">Equipment Condition and Maintenance Progress</div><div class="infoGrid">${Object.entries(maintenanceModel(state).fields(wo)).map(([key,value])=>`<div class="cell"><div class="fieldLabel">${h(key)}</div><div class="fieldValue" style="white-space:pre-wrap;overflow-wrap:anywhere">${h(value)}</div></div>`).join("")}</div></section>`;
-}
-function useMaintenanceCloseout(state) {
-  const [request,setRequest]=useState(null),resolver=useRef(null);
-  const model=maintenanceModel(state);
-  const finish=value=>{const resolve=resolver.current;resolver.current=null;setRequest(null);resolve?.(value);};
-  useEffect(()=>()=>{resolver.current?.(null);resolver.current=null;},[]);
-  const ask=wo=>new Promise(resolve=>{
-    if(resolver.current){resolve(null);return;}
-    resolver.current=resolve;
-    const condition=model.closureCondition(wo,model.fault(wo)?model.green:model.condition(model.idOf(wo)));
-    setRequest({wo,date:wo.completed||wo.completedDate||model.asOf,condition,note:wo.statusNote||"",error:""});
-  });
-  const others=request?model.openFaults(model.idOf(request.wo),request.wo.id):[];
-  const dialog=request?<Modal title={`Close Work Order — ${request.wo.id||"New"}`} onClose={()=>finish(null)} layer={2400} fullScreen={false} maxWidth={600}>
-    <p style={{fontSize:13,color:T.subtext}}>Confirm the completion date and equipment condition. Closing consumes the listed parts and moves this work order into completed history.</p>
-    {others.length>0&&<div role="status" style={{padding:10,background:T.amberLt,color:T.amber,fontSize:12,marginBottom:12}}>Other unresolved faults: {others.map(w=>w.id).join(", ")}. Equipment will remain flagged until those faults are resolved.</div>}
-    <Field label="Completion Date"><input aria-label="Closeout completion date" style={inp} type="date" max={model.asOf} value={request.date} onChange={e=>setRequest(r=>({...r,date:e.target.value,error:""}))}/></Field>
-    <Field label="Final Equipment Condition"><select aria-label="Closeout equipment condition" style={sel} value={request.condition} onChange={e=>setRequest(r=>({...r,condition:e.target.value}))}>{model.conditions.map(value=><option key={value} value={value} disabled={model.rank(model.closureCondition(request.wo,value))>model.rank(value)}>{value}</option>)}</select></Field>
-    <Field label="Closeout Status Note (optional)"><textarea aria-label="Closeout status note" style={inp} value={request.note} onChange={e=>setRequest(r=>({...r,note:e.target.value}))}/></Field>
-    {request.error&&<div role="alert" style={{color:T.red,fontSize:12}}>{request.error}</div>}
-    <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:12}}><Btn variant="secondary" onClick={()=>finish(null)}>Cancel</Btn><Btn onClick={()=>{
-      if(!model.validDate(request.date)||request.date>model.asOf||(model.validDate(request.wo.created)&&request.date<String(request.wo.created).slice(0,10))){setRequest(r=>({...r,error:"Use a valid completion date between the work order's creation date and today."}));return;}
-      finish({status:"Completed",completed:request.date,completedDate:request.date,equipmentStatus:model.closureCondition(request.wo,request.condition),statusNote:request.note,finalConditionConfirmed:true});
-    }}>Confirm Closeout</Btn></div>
-  </Modal>:null;
-  return [ask,dialog];
-}
-
 function reducer(state, { type, payload }) {
   const locationStampedTypes = new Set(["ADD_EQ","ADD_PART","ADD_INV","ADD_FUEL_CONTAINER","ADD_FUEL_READING","ADD_WO_REQUEST","ADD_PM_SCHEDULE","ADD_INSPECTION_SCHEDULE","ADD_PM_TASK","ADD_INSPECTION_TASK","ADD_PM","ADD_TECH","ADD_USAGE_LOG"]);
   const facilityScopedUpdateTypes = new Set(["UPDATE_EQ","UPDATE_PART","UPDATE_INV","UPDATE_FUEL_CONTAINER","UPDATE_FUEL_READING","UPDATE_PM_SCHEDULE","UPDATE_INSPECTION_SCHEDULE","UPDATE_PM_TASK","UPDATE_INSPECTION_TASK","UPDATE_PM","UPDATE_TECH","UPDATE_USAGE_LOG","UPDATE_WO"]);
   if(locationStampedTypes.has(type)) payload = stampLocation(payload || {}, state);
   if(type === "ADD_WO") payload = stampLocation(payload || {}, state);
   if(facilityScopedUpdateTypes.has(type)) payload = stampLocation(payload || {}, state);
-  if(type==="ADD_WO"||type==="UPDATE_WO")payload={...payload,status:maintenanceModel(state).stage(payload)};
   switch(type) {
     case "REPLACE_STATE": {
       const restored = normalizeMaintForgeSingleSite({ ...state, ...payload });
       // Recover missing service baselines from dated history without replaying inventory or schedules.
       const equipment = (restored.workOrders || []).reduce((equipment,wo)=>syncCompletedServiceBaseline(equipment,wo,true), restored.equipment || []);
-      const readiness=maintenanceModel({...restored,equipment});
-      const align=asset=>readiness.openFaults(asset.id).length?{...asset,status:readiness.condition(asset.id)}:asset;
-      return { ...restored, equipment:equipment.map(eq=>({...align(eq),...(eq.attachments?{attachments:eq.attachments.map(align)}:{})})) };
+      return { ...restored, equipment };
     }
     case "SYNC_MANUAL_PM_WARNINGS": {
       const due=manualPMScheduleWarnings(state,payload);
@@ -1599,10 +1496,12 @@ function reducer(state, { type, payload }) {
         const linked=new Set([payload.scheduleId,...(payload.pmScheduleIds||[])].filter(Boolean).map(String));
         if(linked.size && (state.workOrders||[]).some(w=>w.woType==="Service" && w.status!=="Completed" && [w.scheduleId,...(w.pmScheduleIds||[])].some(id=>id&&linked.has(String(id)))))return state;
       }
-      const reconciled=maintenanceModel(state).reconcile(payload,undefined,true);
       const shouldConsume = payload.status === "Completed" && !payload.inventoryConsumed && !payload.historicalImport;
-      const savedWO = shouldConsume ? { ...reconciled.wo, inventoryConsumed:true } : reconciled.wo;
-      const equipment = reconciled.equipment;
+      const savedWO = shouldConsume ? { ...payload, inventoryConsumed:true } : payload;
+      const equipmentStatus = savedWO.status==="Completed" ? "Fully Operational" : (savedWO.equipmentStatus || null);
+      const equipment = equipmentStatus
+        ? state.equipment.map(e => e.id===savedWO.equipment ? { ...e, status:equipmentStatus } : e)
+        : state.equipment;
       const parts = shouldConsume ? adjustInventoryForWO(state.parts, savedWO.partsUsed, -1) : state.parts;
       const lubricants = shouldConsume ? adjustLubricantsForWO(state.lubricants, savedWO.partsUsed, -1) : (state.lubricants||[]);
       return { ...state, parts, lubricants, equipment:syncCompletedServiceBaseline(equipment,savedWO), workOrders: [savedWO,...state.workOrders], notifications:[makeNotification({id:`N${Date.now()}`,type:"wo",msg:`Work Order ${savedWO.id} created`,read:false}),...state.notifications] };
@@ -1613,12 +1512,12 @@ function reducer(state, { type, payload }) {
       const willBeCompleted = payload.status === "Completed";
       let parts = state.parts;
       let lubricants = state.lubricants||[];
-      let payloadWithStatus = payload.status==="Completed" && maintenanceModel(state).stage(prevWO)!=="Completed" && !payload.completed ? {...payload,completed:today()} : payload;
+      let payloadWithStatus = payload.status==="Completed" && prevWO?.status!=="Completed" && !payload.completed ? {...payload,completed:today()} : payload;
 
       // Inventory is consumed only when the WO closes/completes.
       // If a completed WO is reopened, restore those parts. If closed again, consume again.
       if(prevWO) {
-        if(!wasConsumed && willBeCompleted && !payload.historicalImport && !maintenanceModel(state).closed(prevWO)) {
+        if(!wasConsumed && willBeCompleted && !payload.historicalImport) {
           parts = adjustInventoryForWO(parts, payload.partsUsed, -1);
           lubricants = adjustLubricantsForWO(lubricants, payload.partsUsed, -1);
           payloadWithStatus = { ...payloadWithStatus, inventoryConsumed:true };
@@ -1636,12 +1535,14 @@ function reducer(state, { type, payload }) {
         }
       }
 
-      const reconciled=maintenanceModel(state).reconcile(payloadWithStatus,prevWO,true);
-      payloadWithStatus=reconciled.wo;
+      payloadWithStatus = payloadWithStatus.status==="Completed" ? { ...payloadWithStatus, equipmentStatus:"Fully Operational" } : payloadWithStatus;
       const updated = state.workOrders.map(w => w.id===payload.id ? payloadWithStatus : w);
-      const equipment = reconciled.equipment;
+      const equipmentStatus = payloadWithStatus.equipmentStatus || null;
+      const equipment = equipmentStatus
+        ? state.equipment.map(e => e.id===payloadWithStatus.equipment ? { ...e, status:equipmentStatus } : e)
+        : state.equipment;
       /* If WO is being completed and is linked to a PM schedule, advance the schedule */
-      if(payload.status==="Completed" && maintenanceModel(state).stage(prevWO)!=="Completed" && (payload.scheduleId || payload.pmScheduleIds?.length)) {
+      if(payload.status==="Completed" && prevWO?.status!=="Completed" && (payload.scheduleId || payload.pmScheduleIds?.length)) {
         const completedScheduleIds = Array.from(new Set([...(payload.pmScheduleIds||[]),payload.scheduleId].filter(Boolean).map(String)));
         const matchedSchedules = (state.pmSchedules||[]).filter(s=>String(s.equipmentId)===String(payload.equipment??payload.equipmentId) && completedScheduleIds.includes(String(s.id)));
         if(matchedSchedules.length) {
@@ -1684,7 +1585,7 @@ function reducer(state, { type, payload }) {
         }
       }
       /* Inspection completion is a single durable transaction. Resolve legacy WOs even if linkage fields are missing. */
-      if(payload.status==="Completed" && maintenanceModel(state).stage(prevWO)!=="Completed" && payload.woType==="Inspection") {
+      if(payload.status==="Completed" && prevWO?.status!=="Completed" && payload.woType==="Inspection") {
         const schedule = (state.inspectionSchedules||[]).find(s =>
           (payload.inspectionScheduleId && String(s.id)===String(payload.inspectionScheduleId)) ||
           (String(s.equipmentId||"")===String(payload.equipment||payload.equipmentId||"") && payload.inspectionTaskId && String(s.taskId||"")===String(payload.inspectionTaskId)) ||
@@ -1724,7 +1625,7 @@ function reducer(state, { type, payload }) {
               String(w.inspectionTaskName || w.title || "").replace(/^inspection\s*-\s*/i,"").trim().toLowerCase()===taskName;
             const sameOccurrence = String(w.inspectionDueOccurrence || w.due || "").slice(0,10)===occurrence;
             return sameEquipment && sameOccurrence && (sameSchedule || sameTask)
-              ? { ...w, status:"Completed", completed:doneDate, completedDate:doneDate, equipmentStatus:payloadWithStatus.equipmentStatus, finalEquipmentCondition:payloadWithStatus.equipmentStatus, duplicateInspectionOccurrence:true, duplicateOfInspectionWO:payload.id }
+              ? { ...w, status:"Completed", completed:doneDate, completedDate:doneDate, equipmentStatus:"Fully Operational", duplicateInspectionOccurrence:true, duplicateOfInspectionWO:payload.id }
               : w;
           });
           return { ...state, lubricants, parts, equipment, workOrders:finalWOs, inspectionSchedules:(state.inspectionSchedules||[]).map(s=>String(s.id)===String(schedule.id)?advanced:s) };
@@ -2130,6 +2031,38 @@ function reducer(state, { type, payload }) {
 const genId = p => ["PT","IS","SCH","PMT","LUB"].includes(p) ? `${p}-${crypto.randomUUID()}` : `${p}-${String(Date.now()).slice(-5)}`;
 const today = () => new Date().toISOString().split("T")[0];
 const isValidISODate = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) && !Number.isNaN(new Date(`${value}T00:00:00Z`).getTime()) && new Date(`${value}T00:00:00Z`).toISOString().slice(0,10) === String(value);
+const formatDateMMDDYYYY = (value = today()) => {
+  const iso = isValidISODate(String(value || "").slice(0,10)) ? String(value).slice(0,10) : today();
+  const [yyyy, mm, dd] = iso.split("-");
+  return `${mm}/${dd}/${yyyy}`;
+};
+const parseDateMMDDYYYY = (value) => {
+  const raw = String(value || "").trim();
+  const mmddyyyy = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if(mmddyyyy) {
+    const [, m, d, y] = mmddyyyy;
+    const iso = `${y}-${String(m).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+    return isValidISODate(iso) ? iso : "";
+  }
+  const isoRaw = raw.slice(0,10);
+  return isValidISODate(isoRaw) ? isoRaw : "";
+};
+
+function askCompletedDate(defaultDate = today()) {
+  const baseDate = isValidISODate(String(defaultDate || "").slice(0,10)) ? String(defaultDate).slice(0,10) : today();
+  const todayDisplay = formatDateMMDDYYYY(today());
+  const useToday = confirm(`Completed today (${todayDisplay})?\n\nOK = use today\nCancel = choose a different completed date`);
+  if(useToday) return today();
+  const entered = prompt("Enter completed date (MM/DD/YYYY):", formatDateMMDDYYYY(baseDate));
+  if(entered === null) return null;
+  const clean = parseDateMMDDYYYY(entered);
+  if(!clean) {
+    alert("Completed date must be in MM/DD/YYYY format.");
+    return null;
+  }
+  return clean;
+}
+
 function printablePartNameWithNumber(part) {
   const name = String(part?.name || part?.partName || part?.description || "—").trim();
   const num = String(part?.partNumber || part?.number || part?.partNo || part?.sku || "").trim();
@@ -2357,11 +2290,6 @@ const statusStyle = {
   "Open":                          { color:T.accent, bg:"#eff6ff",  border:"#bfdbfe" },
   "In Progress":                   { color:T.amber, bg:"#fffbeb",  border:"#fcd34d" },
   "Completed":                     { color:T.green, bg:"#ecfdf5",  border:"#6ee7b7" },
-  "Pending Diagnosis": { color:T.accent, bg:T.accentLt, border:T.border },
-  "Pending Parts": { color:"#6b21a8", bg:"#faf5ff", border:"#e9d5ff" },
-  "Pending Repair": { color:T.amber, bg:T.amberLt, border:T.border },
-  "Ready for Final Inspection": { color:T.accent, bg:T.accentLt, border:T.border },
-  "Closed": { color:T.green, bg:T.greenLt, border:T.border },
   "Awaiting Parts":                { color:"#6b21a8", bg:"#faf5ff",  border:"#e9d5ff" },
   "On Hold":                       { color:"#7f1d1d", bg:"#fef2f2",  border:"#fca5a5" },
   "Pending Diagnostic":            { color:"#0f766e", bg:"#f0fdfa",  border:"#99f6e4" },
@@ -2467,10 +2395,10 @@ const Field = ({ label, children, half }) => (
   </div>
 );
 
-function Modal({ title, onClose, children, maxWidth=560, fullScreen=true, layer=2000 }) {
+function Modal({ title, onClose, children, maxWidth=560, fullScreen=true }) {
   const isFullScreen = fullScreen !== false;
   return (
-    <div className="mf-modal-backdrop" style={{ position:"fixed", inset:0, background:"rgba(15,23,42,.56)", zIndex:layer, display:"flex", alignItems:"stretch", justifyContent:"center", padding:isFullScreen?8:16, backdropFilter:"blur(6px)", WebkitBackdropFilter:"blur(6px)" }}>
+    <div className="mf-modal-backdrop" style={{ position:"fixed", inset:0, background:"rgba(15,23,42,.56)", zIndex:2000, display:"flex", alignItems:"stretch", justifyContent:"center", padding:isFullScreen?8:16, backdropFilter:"blur(6px)", WebkitBackdropFilter:"blur(6px)" }}>
       <div className="mf-modal-panel" style={{ background:T.card, borderRadius:isFullScreen?14:18, border:`1px solid ${T.border}`, width:isFullScreen?"calc(100vw - 16px)":"100%", maxWidth:isFullScreen?"none":maxWidth, height:isFullScreen?"calc(100vh - 16px)":"auto", maxHeight:isFullScreen?"calc(100vh - 16px)":"92vh", overflowY:"auto", overflowX:"auto", boxShadow:"0 24px 80px rgba(15,23,42,.28)", minWidth:0 }}>
         <div className="mf-modal-header" style={{ padding:isFullScreen?"16px 24px":"16px 20px", borderBottom:`1px solid ${T.border}`, display:"flex", justifyContent:"space-between", alignItems:"center", gap:12, position:"sticky", top:0, background:T.card, zIndex:3 }}>
           <h3 style={{ margin:0, fontFamily:T.sans, fontSize:17, fontWeight:900, color:T.text, minWidth:0, overflowWrap:"anywhere" }}>{title}</h3>
@@ -3114,14 +3042,7 @@ function Dashboard({ state, dispatch, setTab, onSettings, preferenceKey="maintfo
   </div>;
 }
 
-function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWORequest, syncStatus="idle", lastSaveError=null, onRetrySave, draftScope="" }) {
-  const maintenance=maintenanceModel(state);
-  const [requestCloseout,closeoutDialog]=useMaintenanceCloseout(state);
-  const [boardSearch,setBoardSearch]=useState("");
-  const [followUp,setFollowUp]=useState(null),[followUpError,setFollowUpError]=useState("");
-  const [statusDrafts,setStatusDrafts,,statusDraftError]=useSpreadsheetDrafts("maintforge.status-board.v1:"+(draftScope||spreadsheetDraftScope(state)));
-  const openFollowUp=wo=>{setFollowUp({id:wo.id,waitingParts:wo.waitingParts||"",partsETA:wo.partsETA||"",estimatedCompletion:wo.estimatedCompletion||"",statusNote:wo.statusNote||"",...(statusDrafts[wo.id]||{})});setFollowUpError("");};
-  const editFollowUp=(key,value)=>{const next={...followUp,[key]:value};setFollowUp(next);setStatusDrafts(prev=>({...prev,[next.id]:next}));setFollowUpError("");};
+function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWORequest }) {
   const [showLubricantPicker,setShowLubricantPicker]=useState(false);
   const [lubricantPick,setLubricantPick]=useState({id:"",qty:"",unit:"qt"});
   const [showNewFluid,setShowNewFluid]=useState(false);
@@ -3174,7 +3095,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
   });
   const [filter, setFilter]     = useState("Active"); // "Active" = Open+InProgress default
   const [typeFilter, setTypeFilter] = useState("All");
-  const [sortBy, setSortBy]         = useState("equipmentStatus");
+  const [sortBy, setSortBy]         = useState("created");
   const [sortDir, setSortDir]       = useState("desc");
   const [priorityFilter, setPriorityFilter] = useState("All");
   const [equipmentStatusFilter, setEquipmentStatusFilter] = useState("All");
@@ -3238,16 +3159,18 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     "Operational with Deficiencies": 2,
     "Out of Service / Deadline": 3,
   }[status] || 99);
-  const getWOEquipmentStatus = (w) => maintenance.orderCondition(w);
+  const getWOEquipmentStatus = (w) => {
+    const eq = (state.equipment||[]).find(e=>String(e.id)===String(workOrderEquipmentId(w)));
+    return w.status==="Completed" ? "Fully Operational" : (w.equipmentStatus || eq?.status || "Fully Operational");
+  };
 
   const filtered = (state.workOrders||[]).filter(w=>{
-    const matchStatus   = filter==="Active"?!maintenance.closed(w):filter==="All"?true:maintenance.stage(w)===filter;
+    const matchStatus   = filter==="Active"?(w.status!=="Completed"):filter==="All"?true:w.status===filter;
     const matchType     = typeFilter==="All"     || w.woType===typeFilter;
     const matchPriority = priorityFilter==="All" || w.priority===priorityFilter;
     const woEqStatus = getWOEquipmentStatus(w);
     const matchEquipmentStatus = equipmentStatusFilter==="All" || equipmentStatusFilter==="allAsc" || equipmentStatusFilter==="allDesc" || woEqStatus===equipmentStatusFilter;
-    const matchSearch=[w.equipment,w.id,w.equipmentLabel,maintenance.asset(w.equipment)?.name,w.faultDescription,w.description,w.title,w.waitingParts,w.statusNote].some(value=>String(value||"").toLowerCase().includes(boardSearch.trim().toLowerCase()));
-    return matchSearch && matchStatus && matchType && matchPriority && matchEquipmentStatus && matchCompletedDate(w);
+    return matchStatus && matchType && matchPriority && matchEquipmentStatus && matchCompletedDate(w);
   }).sort((a,b)=>{
     const compareBySelectedSort = () => {
       let cmp = 0;
@@ -3256,7 +3179,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       else if(sortBy==="created") cmp = (a.created||"").localeCompare(b.created||"");
       else if(sortBy==="completed") cmp = getCompletedDate(a).localeCompare(getCompletedDate(b));
       else if(sortBy==="status")  cmp = (a.status||"").localeCompare(b.status||"");
-      else if(sortBy==="equipmentStatus") {cmp = equipmentStatusRank(getWOEquipmentStatus(a)) - equipmentStatusRank(getWOEquipmentStatus(b));if(!cmp)return String(a.equipment).localeCompare(String(b.equipment),undefined,{numeric:true})||String(b.created||"").localeCompare(String(a.created||""));}
+      else if(sortBy==="equipmentStatus") cmp = equipmentStatusRank(getWOEquipmentStatus(a)) - equipmentStatusRank(getWOEquipmentStatus(b));
       else if(sortBy==="cost") {
         cmp = woTotalCost(a)-woTotalCost(b);
       }
@@ -3343,8 +3266,8 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     setForm(applyDefaultMechanic({
       woType,
       title:buildTitle(woType, ""),
-      status:woType==="Repair"?"Pending Diagnosis":"Open",
-      equipmentStatus:woType==="Repair"?maintenance.amber:maintenance.green,
+      status:"Open",
+      equipmentStatus:"Fully Operational",
       priority:state.settings?.defaultPriority || "Medium",
       created:today(),
       due:"",
@@ -3383,7 +3306,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const attachment = item.parentId ? (parentEq?.attachments||[]).find(a=>String(a.id)===String(item.id)) : null;
     const latestUsage = latestUsageForEquipment(item.id);
     const asset = attachment || eq;
-    setForm(f=>({...f, woType:f.woType||"Repair", equipment:item.id, equipmentLabel:item.label, equipmentSub:item.sub, equipmentType:item.type, parentName:item.parentName||item.parentNomenclature||null, parentId:item.parentId||null, equipmentStatus:maintenance.defaultCondition({woType:f.woType||"Repair",equipment:item.id}), faultCondition:(f.woType||"Repair")==="Repair"?maintenance.amber:undefined, usageType:asset?.usageType||"hours", usageNA:usageTrackingIsOff(asset) || String(asset?.usageType||"").toLowerCase().replace(/[\s_-]/g, "") === "nousage", usageHours:asset?.trackUsage ? (latestUsage.hours||String(asset.currentHours||"")) : "", usageMileage:asset?.trackUsage ? (latestUsage.mileage||String(asset.currentMileage||"")) : ""}));
+    setForm(f=>({...f, woType:f.woType||"Repair", equipment:item.id, equipmentLabel:item.label, equipmentSub:item.sub, equipmentType:item.type, parentName:item.parentName||item.parentNomenclature||null, parentId:item.parentId||null, equipmentStatus:(parentEq||eq)?.status||"Fully Operational", usageType:asset?.usageType||"hours", usageNA:usageTrackingIsOff(asset) || String(asset?.usageType||"").toLowerCase().replace(/[\s_-]/g, "") === "nousage", usageHours:asset?.trackUsage ? (latestUsage.hours||String(asset.currentHours||"")) : "", usageMileage:asset?.trackUsage ? (latestUsage.mileage||String(asset.currentMileage||"")) : ""}));
     setModal("form");
   };
 
@@ -3395,9 +3318,9 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const requestedAsset=parentEq?(parentEq.attachments||[]).find(a=>String(a.id)===String(item.id)):state.equipment.find(e=>String(e.id)===String(item.id));
     setEqSearch("");
     setForm(applyDefaultMechanic({
-      woType:initialWORequest.woType||"Repair", title:buildTitle(initialWORequest.woType||"Repair", ""), status:(initialWORequest.woType||"Repair")==="Repair"?"Pending Diagnosis":"Open",
+      woType:initialWORequest.woType||"Repair", title:buildTitle(initialWORequest.woType||"Repair", ""), status:"Open",
       equipment:item.id, equipmentLabel:item.label, equipmentSub:item.sub, equipmentType:item.type, parentName:item.parentName||item.parentNomenclature||null, parentId:item.parentId||null,
-      equipmentStatus:maintenance.defaultCondition({woType:initialWORequest.woType||"Repair",equipment:item.id}), faultCondition:(initialWORequest.woType||"Repair")==="Repair"?maintenance.amber:undefined, priority:state.settings?.defaultPriority || "Medium", created:today(), due:"", tech:"", techId:"", laborHours:0, laborCost:0, partsCost:0, partsUsed:[], outsideServices:[], mechanicNotes:"", faultEnabled:true, faultDescription:"", usageType:requestedAsset?.usageType||"hours", usageHours:"",usageMileage:"",usageNA:usageTrackingIsOff(requestedAsset), repairCause:"", correctiveAction:"", serviceChecklist:"", inspectionFindings:"", inspectionStepResults:[]
+      equipmentStatus:parentEq?.status||"Fully Operational", priority:state.settings?.defaultPriority || "Medium", created:today(), due:"", tech:"", techId:"", laborHours:0, laborCost:0, partsCost:0, partsUsed:[], outsideServices:[], mechanicNotes:"", faultEnabled:true, faultDescription:"", usageType:requestedAsset?.usageType||"hours", usageHours:"",usageMileage:"",usageNA:usageTrackingIsOff(requestedAsset), repairCause:"", correctiveAction:"", serviceChecklist:"", inspectionFindings:"", inspectionStepResults:[]
     }));
     setModal("form");
     onConsumeWORequest?.();
@@ -3416,7 +3339,6 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const needsManualUsagePrompt = (wo.woType === "Inspection") && eq && !eq.trackUsage && !hasAnyUsageReading && !wo.usageNA;
     setForm({
       ...wo,
-      equipmentStatus:maintenance.orderCondition(wo),
       partsUsed:wo.partsUsed||[],
       outsideServices:wo.outsideServices||[],
       usageType: wo.usageType || eq?.usageType || "hours",
@@ -3494,11 +3416,10 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     return false;
   };
 
-  const save = async (isEdit, completeNow=false) => {
+  const save = (isEdit, completeNow=false) => {
     const inputForm = completeNow ? {...form,status:"Completed"} : form;
     if(!inputForm.equipment) return alert("Equipment required.");
     if(!(inputForm.faultDescription||"").trim()) return alert("Description required.");
-    for(const key of ["partsETA","estimatedCompletion"])if(inputForm[key]&&!maintenance.validDate(inputForm[key]))return alert("Enter valid ETA/completion dates or leave them blank.");
     const usageModeReq = String(inputForm.usageType||"hours").toLowerCase();
     const selectedEquipment = state.equipment.find(e=>e.id===inputForm.equipment);
     const selectedAttachmentParent = !selectedEquipment ? state.equipment.find(e=>(e.attachments||[]).some(a=>String(a.id)===String(inputForm.equipment))) : null;
@@ -3569,15 +3490,11 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       const previousGallons=prevWO?.inventoryConsumed?(prevWO.partsUsed||[]).filter(row=>row.kind==="lubricant"&&String(row.lubricantId)===fluidId).reduce((sum,row)=>sum+Number(row.gallons||0),0):0;
       if(gallons>Number(fluid.onHand||0)+previousGallons+1e-9)return alert(`Not enough ${fluid.name} in fluid inventory. Available: ${(Number(fluid.onHand||0)+previousGallons).toFixed(2)} gal.`);
     }
-    if(formWithLatestUsage.status==="Completed"&&(!prevWO||prevWO.status!=="Completed")){
-      const closeout=await requestCloseout(formWithLatestUsage);if(!closeout)return;Object.assign(formWithLatestUsage,closeout);
-    }
     const partPlan=planWorkOrderParts(state.parts||[],formWithLatestUsage.partsUsed||[],{historicalImport:!!formWithLatestUsage.historicalImport});
     if(partPlan.error)return alert(partPlan.error);
-    const saveWithParts=action=>{
-      const workOrderAction={...action,payload:maintenance.reconcile(action.payload,prevWO).wo};
-      return partPlan.actions.length?dispatch({type:"SAVE_WO_WITH_PARTS",payload:{expectedParts:JSON.stringify(state.parts||[]),actions:partPlan.actions,workOrderAction}}):dispatch(workOrderAction);
-    };
+    const saveWithParts=workOrderAction=>partPlan.actions.length
+      ? dispatch({type:"SAVE_WO_WITH_PARTS",payload:{expectedParts:JSON.stringify(state.parts||[]),actions:partPlan.actions,workOrderAction}})
+      : dispatch(workOrderAction);
     const newParts = partPlan.partsUsed.map(raw=>{
       const p = {...raw};
       if(p.kind==="lubricant" && p.lubricantId) {
@@ -3601,8 +3518,10 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       const isClosingNow = prevWO && prevWO.status !== "Completed" && payload.status === "Completed";
       if(prevWO && payload.status !== prevWO.status && !confirmWOStatusChange(prevWO, payload.status)) return;
       if(isClosingNow) {
-        payload=maintenance.reconcile(payload,prevWO).wo;
-        readingDate=payload.completed;
+        const completedDate = askCompletedDate(payload.completed || payload.completedDate || today());
+        if(!completedDate) return;
+        payload = { ...payload, completed:completedDate, completedDate:completedDate, equipmentStatus:"Fully Operational" };
+        readingDate=completedDate;
       }
       saveWithParts({type:"UPDATE_WO", payload});
       if(isClosingNow) {
@@ -3639,11 +3558,11 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
   const del = id => { if(confirm("Delete this work order?")){ dispatch({type:"DELETE_WO",payload:id}); setModal(null); setDetailWO(null); }};
 
   const confirmWOStatusChange = (wo, nextStatus) => {
-    const currentStatus = maintenance.stage(wo);
+    const currentStatus = wo?.status || "Open";
     if(currentStatus === nextStatus) return true;
     const woLabel = wo?.id || wo?.woNumber || "this work order";
     if(nextStatus === "Completed") {
-      return true;
+      return confirm(`Close ${woLabel}?\n\nThis will mark the work order completed, set the equipment back to Fully Operational, consume any parts listed, and ask for the completed date.`);
     }
     if(currentStatus === "Completed" && nextStatus !== "Completed") {
       return confirm(`Re-open ${woLabel}?\n\nAny parts previously consumed by this work order will be restocked until the work order is closed again.`);
@@ -3651,15 +3570,25 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     return true;
   };
 
-  const quickUpdateWO = async (wo, changes) => {
-    const current=(state.workOrders||[]).find(w=>String(w.id)===String(wo.id))||wo;
-    const isClosing=changes.status==="Completed"&&!maintenance.closed(current);
-    if(changes.status&&!confirmWOStatusChange(current,changes.status))return;
-    const closeout=isClosing?await requestCloseout({...current,...changes}):{};
-    if(isClosing&&!closeout)return;
-    const next=maintenance.reconcile({...current,...changes,...closeout},current).wo;
-    dispatch({type:"UPDATE_WO",payload:next});
-    if(isClosing&&confirm(`Work order ${next.id} closed. Print it now?`))printWO(next);
+  const quickUpdateWO = (wo, changes) => {
+    const nextStatus = changes.status || wo.status || "Open";
+    const isClosingNow = changes.status && (wo.status || "Open") !== "Completed" && nextStatus === "Completed";
+    if(changes.status && !confirmWOStatusChange(wo, nextStatus)) return;
+    const selectedCompletedDate = isClosingNow ? askCompletedDate(wo.completed || wo.completedDate || wo.dateCompleted || wo.closedDate || today()) : null;
+    if(isClosingNow && !selectedCompletedDate) return;
+    const next = {
+      ...wo,
+      ...changes,
+      equipmentStatus: nextStatus === "Completed" ? "Fully Operational" : (changes.equipmentStatus || wo.equipmentStatus || "Fully Operational"),
+      completed: nextStatus === "Completed" ? (selectedCompletedDate || wo.completed || wo.completedDate || wo.dateCompleted || wo.closedDate || today()) : (changes.status && changes.status !== "Completed" ? "" : wo.completed),
+      completedDate: nextStatus === "Completed" ? (selectedCompletedDate || wo.completedDate || wo.completed || wo.dateCompleted || wo.closedDate || today()) : (changes.status && changes.status !== "Completed" ? "" : wo.completedDate),
+    };
+    dispatch({ type:"UPDATE_WO", payload:next });
+    if(changes.status && (wo.status || "Open") !== "Completed" && nextStatus === "Completed") {
+
+        if(confirm(`Work order ${next.id || next.woNumber || ""} was completed. Print it now?`)) printWO(next);
+
+    }
   };
 
   /* ---- Print Work Order ---- */
@@ -3728,10 +3657,10 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     };
     const C = colorMap[colorKey] || colorMap[defaultTypeColors[printTypeKey]] || colorMap.blue;
 
-    const woRows = [{...maintenanceModel(state).fields(wo),"WO #":wo.id, Title:wo.title||"", Status:wo.status||"", Priority:wo.priority||"", Equipment:eq?`${eq.name} (${eq.id})`:wo.equipment||"", Mechanic:wo.tech||"", Created:wo.created||"", Due:wo.due||"", Completed:wo.completed||"", "Labor Hours":laborHoursTotal.toFixed(1), Labor:moneyText(laborTotal), Parts:moneyText(partsTotal), Total:moneyText(grandTotal), Description:printableDescription, "Work Performed":wo.description||"", Notes:wo.mechanicNotes||""}];
+    const woRows = [{"WO #":wo.id, Title:wo.title||"", Status:wo.status||"", Priority:wo.priority||"", Equipment:eq?`${eq.name} (${eq.id})`:wo.equipment||"", Mechanic:wo.tech||"", Created:wo.created||"", Due:wo.due||"", Completed:wo.completed||"", "Labor Hours":laborHoursTotal.toFixed(1), Labor:moneyText(laborTotal), Parts:moneyText(partsTotal), Total:moneyText(grandTotal), Description:printableDescription, "Work Performed":wo.description||"", Notes:wo.mechanicNotes||""}];
     const woCsv = rowsToDataUri(woRows);
     const emailSubject = `Work Order ${wo.id || ""} - ${wo.title || workType}`;
-    const emailBody = [`MaintForge Work Order ${wo.id || ""}`, "", `Type: ${workType}`, `Status: ${wo.status || ""}`, ...Object.entries(maintenanceModel(state).fields(wo)).map(([key,value])=>`${key}: ${value}`), `Equipment: ${eq ? `${eq.name} (${eq.id})` : (wo.equipment || "")}`, `Created: ${wo.created || ""}`, `Completed: ${wo.completed || ""}`, `Mechanic: ${wo.tech || ""}`, "", "Problem / Requested Service:", printableDescription || "", "", "Work Performed:", wo.description || wo.workPerformed || "", "", "Notes:", wo.mechanicNotes || "", "", `Total: ${money(grandTotal)}`].join("\n");
+    const emailBody = [`MaintForge Work Order ${wo.id || ""}`, "", `Type: ${workType}`, `Status: ${wo.status || ""}`, `Equipment: ${eq ? `${eq.name} (${eq.id})` : (wo.equipment || "")}`, `Created: ${wo.created || ""}`, `Completed: ${wo.completed || ""}`, `Mechanic: ${wo.tech || ""}`, "", "Problem / Requested Service:", printableDescription || "", "", "Work Performed:", wo.description || wo.workPerformed || "", "", "Notes:", wo.mechanicNotes || "", "", `Total: ${money(grandTotal)}`].join("\n");
     const emailHref = `mailto:?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
 
     const cleanServiceDescription = (value) => wo.woType==="Service" ? String(value||"").replace(/(?:^|\n)\s*Service Steps:\s*[\s\S]*$/i,"").replace(/\b(?:Manually triggered service|Auto-generated service|Automatically triggered service)\s*:\s*/gi,"").trim() : value;
@@ -3806,7 +3735,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
         <header class="top">
           <div class="logoBox">${companyLogo?`<img src="${companyLogo}" alt="Logo">`:`<div class="logoText">LOGO</div>`}</div>
           <div class="companyBox"><div class="company" style="font-size:${workOrderBrandFontSize(companyName)}px">${h(companyName)}</div>${printableLocationName ? `<div class="facilityName" style="font-size:${workOrderLocationFontSize(printableLocationName)}px">${h(printableLocationName)}</div>` : ""}<div class="typePill"><span>${typeIcon}</span><span>${h(workType)}</span></div></div>
-          <div class="numberBox"><div class="woNumber"><div class="label">Work Order Number</div><div class="number">${h(wo.id || "")}</div></div><div class="status ${statusClass}">${h(maintenanceModel(state).label(wo))}</div></div>
+          <div class="numberBox"><div class="woNumber"><div class="label">Work Order Number</div><div class="number">${h(wo.id || "")}</div></div><div class="status ${statusClass}">${h(wo.status || "Open")}</div></div>
         </header>
 
         ${printOpt("showDates") ? `<div class="dateGrid">
@@ -3840,7 +3769,6 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
           return steps.length?`<div class="textBlock"><div class="fieldLabel">Service Procedures — Completion Status</div><table class="data-table"><thead><tr><th style="width:16%">Status</th><th>Procedure / Work Details</th></tr></thead><tbody>${steps.map((step,i)=>`<tr><td style="font-weight:900;white-space:nowrap">${wo.serviceStepCompleted?.[i]?"Completed":"Not Completed"}</td><td>${h(step)}${(wo.taskProcedureSnapshot?.stepNotes||wo.serviceStepNotes)?.[i]?`<br><small>${h((wo.taskProcedureSnapshot?.stepNotes||wo.serviceStepNotes)[i])}</small>`:""}</td></tr>`).join("")}</tbody></table></div>`:"";
         })() : ""}
         </section>` : ""}
-        ${maintenanceStatusPrintHtml(state,wo)}
         ${inspectionChecklistPrint}
 
         ${(printOpt("showParts") || printOpt("showOutsideServices") || printOpt("showLaborHours") || printOpt("showLaborTotal") || printOpt("showGrandTotal") || printOpt("showCosts")) ? `<section class="section" data-print-item="Parts and Labor Summary">
@@ -3916,17 +3844,12 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
 
         <div className="mf-wo-full" style={{ gridColumn:"span 2", marginBottom:10, padding:"10px 12px", border:`1px solid ${T.border}`, borderRadius:8, background:T.grayLt, fontFamily:T.sans, fontSize:13, fontWeight:700, color:T.text }}>Work Order Type: {typeInfo?.label || `${form.woType||"Repair"} Work Order`}</div>
 
-        <Field label="Equipment Condition" half>
-          <select style={{...sel, minWidth:260, width:"100%"}} value={form.equipmentStatus||"Fully Operational"} onChange={e=>setForm(f=>({...f,equipmentStatus:e.target.value,conditionChangeRequested:true}))}>
-            {["Fully Operational","Operational with Deficiencies","Out of Service / Deadline"].map(s=><option key={s} disabled={!maintenance.closed(form)&&maintenance.fault(form)&&s===maintenance.green}>{s}</option>)}
+        <Field label="Equipment Status" half>
+          <select style={{...sel, minWidth:260, width:"100%"}} value={form.equipmentStatus||"Fully Operational"} onChange={e=>setForm(f=>({...f,equipmentStatus:e.target.value}))}>
+            {["Fully Operational","Operational with Deficiencies","Out of Service / Deadline"].map(s=><option key={s}>{s}</option>)}
           </select>
         </Field>
 
-        <Field label="Maintenance Status" half><select aria-label="Work order maintenance status" style={sel} value={maintenance.stage(form)} onChange={e=>setForm(f=>({...f,status:e.target.value}))}>{!WORK_ORDER_STATUS_OPTIONS.includes(maintenance.stage(form))&&<option value={maintenance.stage(form)}>{maintenance.label(form)}</option>}{WORK_ORDER_STATUS_OPTIONS.map(value=><option key={value} value={value}>{value==="Completed"?"Close Work Order…":value}</option>)}</select></Field>
-        <Field label="Awaiting Parts (optional)" half><input style={inp} value={form.waitingParts||""} onChange={e=>setForm(f=>({...f,waitingParts:e.target.value}))}/></Field>
-        <Field label="Parts ETA (optional)" half><input style={inp} type="date" value={form.partsETA||""} onChange={e=>setForm(f=>({...f,partsETA:e.target.value}))}/></Field>
-        <Field label="Estimated Completion (optional)" half><input style={inp} type="date" value={form.estimatedCompletion||""} onChange={e=>setForm(f=>({...f,estimatedCompletion:e.target.value}))}/></Field>
-        <Field label="Latest Status Note (optional)" half><input style={inp} value={form.statusNote||""} onChange={e=>setForm(f=>({...f,statusNote:e.target.value}))}/></Field>
         <Field label="Priority" half>
           <select style={sel} value={form.priority||"Medium"} onChange={e=>setForm(f=>({...f,priority:e.target.value}))}>
             {["High","Medium","Low"].map(p=><option key={p}>{p}</option>)}
@@ -4299,11 +4222,14 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
     const total = (+wo.laborCost||0)+partsTotal+outsideServicesSubtotal;
     const isCompleted = wo.status==="Completed";
 
-    const completeWO = async () => {
-      const closeout=await requestCloseout(wo);if(!closeout)return;
-      const updated=maintenance.reconcile({...wo,...closeout},wo).wo;
-      dispatch({type:"UPDATE_WO",payload:updated});setModal(null);setDetailWO(null);
-      if(confirm("Work order closed. Would you like to print it?"))printWO(updated);
+    const completeWO = () => {
+      if(!confirmWOStatusChange(wo, "Completed")) return;
+      const completedDate = askCompletedDate(wo.completed || wo.completedDate || today());
+      if(!completedDate) return;
+      const updated = { ...wo, status:"Completed", equipmentStatus:"Fully Operational", completed:completedDate, completedDate:completedDate };
+      dispatch({ type:"UPDATE_WO", payload:updated });
+      setModal(null); setDetailWO(null);
+      if(confirm("Work order completed. Would you like to print it?")) printWO(updated);
     };
 
     const updateWO = () => {
@@ -4330,9 +4256,9 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
             <Btn small variant="secondary" onClick={()=>printWO(wo)}>Print / PDF</Btn>
             <Btn small variant="danger" onClick={()=>del(wo.id)}>Delete</Btn>
             {!isCompleted && !editMode && <Btn small onClick={()=>setEditMode(true)} style={{ background:"#1e40af", borderColor:"#1e40af" }}>Update Work Order</Btn>}
-            {!isCompleted && editMode && <Btn small onClick={()=>save(true)}>Save Changes</Btn>}
+            {!isCompleted && editMode && <Btn small onClick={()=>{ let payload={ ...wo, ...form }; const isClosingNow = payload.status!==wo.status && payload.status==="Completed"; if(payload.status!==wo.status && !confirmWOStatusChange(wo, payload.status)) return; if(isClosingNow){ const completedDate = askCompletedDate(payload.completed || payload.completedDate || today()); if(!completedDate) return; payload={ ...payload, completed:completedDate, completedDate:completedDate, equipmentStatus:"Fully Operational" }; } dispatch({ type:"UPDATE_WO", payload }); setEditMode(false); setDetailWO(payload); }} style={{ background:T.green, borderColor:T.green }}>Save Changes</Btn>}
             {!isCompleted && editMode && <Btn small variant="secondary" onClick={()=>{ setEditMode(false); setForm({...wo, partsUsed:wo.partsUsed||[], outsideServices:wo.outsideServices||[]}); }}>Cancel Edit</Btn>}
-            {!isCompleted && !editMode && <Btn small onClick={completeWO} style={{ background:T.green, borderColor:T.green }}>Close Work Order</Btn>}
+            {!isCompleted && !editMode && <Btn small onClick={completeWO} style={{ background:T.green, borderColor:T.green }}>Complete Work Order</Btn>}
             <Btn small variant="danger" onClick={()=>del(wo.id)}>Delete</Btn>
           </div>
         </div>
@@ -4534,73 +4460,130 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
       {/* Toolbar */}
       <div className="mf-wo-toolbar" style={{display:"flex",flexDirection:"column",gap:10,marginBottom:16}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8}}>
-          <div><div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",marginBottom:5}}>Status</div><div style={{display:"flex",gap:0,background:T.card,border:`1px solid ${T.border}`,borderRadius:7,overflow:"hidden",flexWrap:"wrap"}}>{STATUS_TABS.map((s,i)=><button key={s} onClick={()=>setFilter(s)} style={{padding:"7px 12px",border:"none",borderLeft:i>0?`1px solid ${T.border}`:"none",background:filter===s?T.accent:T.card,color:filter===s?"#fff":T.subtext,cursor:"pointer",fontFamily:T.sans,fontSize:11,fontWeight:filter===s?600:400}}>{s==="Completed"?"Closed":s}</button>)}</div></div>
+          <div><div style={{fontSize:11,fontWeight:700,color:T.muted,textTransform:"uppercase",marginBottom:5}}>Status</div><div style={{display:"flex",gap:0,background:T.card,border:`1px solid ${T.border}`,borderRadius:7,overflow:"hidden",flexWrap:"wrap"}}>{STATUS_TABS.map((s,i)=><button key={s} onClick={()=>setFilter(s)} style={{padding:"7px 12px",border:"none",borderLeft:i>0?`1px solid ${T.border}`:"none",background:filter===s?T.accent:T.card,color:filter===s?"#fff":T.subtext,cursor:"pointer",fontFamily:T.sans,fontSize:11,fontWeight:filter===s?600:400}}>{s}</button>)}</div></div>
           <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}><Btn variant="secondary" onClick={()=>setShowFilters(v=>!v)}>☰ Filters{(typeFilter!=="All"||priorityFilter!=="All"||equipmentStatusFilter!=="All"||completedDateFilter!=="all")?" •":""}</Btn><Btn onClick={openAdd}>+ New Work Order</Btn><Btn onClick={()=>openAddForType("Service")} style={{background:"#ca8a04",borderColor:"#ca8a04"}}>+ New Service Work Order</Btn><Btn onClick={()=>openAddForType("Inspection")} style={{background:"#16a34a",borderColor:"#16a34a"}}>+ New Inspection Work Order</Btn></div>
         </div>
         {showFilters && <Card><div className="mf-wo-filter-row" style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"end"}}>
           <Field label="Work Order Type"><select style={{...sel,width:160}} value={typeFilter} onChange={e=>setTypeFilter(e.target.value)}><option value="All">All Types</option>{["Repair","Service","Inspection"].map(t=><option key={t}>{t}</option>)}</select></Field>
           <Field label="Priority"><select style={{...sel,width:150}} value={priorityFilter} onChange={e=>setPriorityFilter(e.target.value)}><option value="All">All Priorities</option>{["High","Medium","Low"].map(p=><option key={p}>{p}</option>)}</select></Field>
-          <Field label="Equipment Condition"><select style={{...sel,width:250}} value={equipmentStatusFilter} onChange={e=>setEquipmentStatusFilter(e.target.value)}><option value="All">All Equipment Statuses</option><option value="allAsc">{EQUIPMENT_STATUS_ALL_SORTS.allAsc}</option><option value="allDesc">{EQUIPMENT_STATUS_ALL_SORTS.allDesc}</option>{EQUIPMENT_STATUS_FILTERS.map(x=><option key={x}>{x}</option>)}</select></Field>
+          <Field label="Equipment Status"><select style={{...sel,width:250}} value={equipmentStatusFilter} onChange={e=>setEquipmentStatusFilter(e.target.value)}><option value="All">All Equipment Statuses</option><option value="allAsc">{EQUIPMENT_STATUS_ALL_SORTS.allAsc}</option><option value="allDesc">{EQUIPMENT_STATUS_ALL_SORTS.allDesc}</option>{EQUIPMENT_STATUS_FILTERS.map(x=><option key={x}>{x}</option>)}</select></Field>
           {filter==="Completed"&&<Field label="Completed"><select style={{...sel,width:160}} value={completedDateFilter} onChange={e=>setCompletedDateFilter(e.target.value)}><option value="all">All Time</option><option value="today">Today</option><option value="thisweek">This Week</option><option value="lastweek">Previous Week</option><option value="thismonth">This Month</option><option value="lastmonth">Previous Month</option></select></Field>}
           <Field label="Sort"><div style={{display:"flex"}}><select style={{...sel,width:170,borderTopRightRadius:0,borderBottomRightRadius:0}} value={sortBy} onChange={e=>setSortBy(e.target.value)}><option value="created">Date Created</option><option value="due">Due Date</option><option value="completed">Completed Date</option><option value="priority">Priority</option><option value="status">Work Order Status</option><option value="equipmentStatus">Equipment Status</option><option value="cost">Cost</option></select><button onClick={()=>setSortDir(d=>d==="asc"?"desc":"asc")} style={{padding:"0 12px",border:`1px solid ${T.border}`,background:T.grayLt,cursor:"pointer"}}>{sortDir==="asc"?"↑":"↓"}</button></div></Field>
           <Btn variant="secondary" onClick={()=>{setTypeFilter("All");setPriorityFilter("All");setEquipmentStatusFilter("All");setCompletedDateFilter("all");}}>Clear Filters</Btn><span style={{fontSize:12,color:T.muted,marginLeft:"auto",paddingBottom:10}}>{filtered.length} work order{filtered.length!==1?"s":""}</span>
         </div></Card>}
       </div>
 
-      <SpreadsheetSyncNotice syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={onRetrySave}/>
-      {statusDraftError&&<div role="alert" style={{color:T.red,fontSize:12}}>{statusDraftError}</div>}
-      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:12}} aria-label="Equipment readiness summary">
-        {maintenance.conditions.map(condition=>{const count=maintenance.assets.filter(asset=>maintenance.condition(asset.id)===condition).length;return <button type="button" key={condition} onClick={()=>{setEquipmentStatusFilter(condition);setFilter("Active");}} style={{flex:"1 1 180px",padding:"10px 12px",textAlign:"left",border:`1px solid ${T.border}`,borderRadius:7,background:T.card,color:T.text,cursor:"pointer"}}><span style={{fontSize:20,fontWeight:800,marginRight:8}}>{count}</span><span style={{fontSize:12}}>{condition===maintenance.red?"🔴 Out of Service":condition===maintenance.amber?"🟡 Operational with Deficiencies":"🟢 Fully Operational"}</span></button>})}
+      {/* Mobile work-order summaries — no horizontal scrolling */}
+      <div className="mf-mobile-summary-list">
+        {filtered.map(wo=>{
+          const eq = state.equipment.find(e=>e.id===wo.equipment);
+          const eqLabel = eq?.name || wo.equipmentLabel || wo.equipment || "—";
+          return <div key={`mobile-${wo.id}`} className="mf-mobile-summary-card mf-mobile-wo-card" onClick={()=>openEdit(wo)} role="button" tabIndex={0}>
+            <div className="mf-mobile-summary-top"><span className="mf-mobile-summary-id">{wo.id || "Work Order"}</span><Badge label={wo.status||"Open"} /></div>
+            <div className="mf-mobile-summary-title">{wo.equipment || "—"} · {eqLabel}</div>
+            <div className="mf-mobile-summary-text">{wo.faultDescription || wo.description || wo.title || "No description"}</div>
+            <div className="mf-mobile-summary-meta"><span>{wo.woType || "Repair"}</span><span>{wo.priority || "Medium"}</span>{wo.created&&<span>Created {wo.created}</span>}{wo.due&&<span>Due {wo.due}</span>}</div>
+            <div className="mf-mobile-wo-actions" onClick={e=>e.stopPropagation()}>
+              <Btn small variant="secondary" onClick={()=>openEdit(wo)}>✏️ Edit</Btn>
+              <Btn small variant="secondary" onClick={()=>printWO(wo)}>🖨 Print / PDF</Btn>
+              <Btn small variant="danger" onClick={()=>del(wo.id)}>🗑 Delete</Btn>
+            </div>
+          </div>;
+        })}
+        {!filtered.length && <div className="mf-mobile-empty">No work orders found.</div>}
       </div>
-      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginBottom:10}}><input aria-label="Search equipment status board" style={{...inp,flex:"1 1 240px",padding:8}} placeholder="Search equipment #, name, fault, WO # or awaiting parts" value={boardSearch} onChange={e=>setBoardSearch(e.target.value)}/><button type="button" onClick={()=>{setEquipmentStatusFilter("All");setFilter("Active");setBoardSearch("");}}>Show All Active</button><span style={{fontSize:12,color:T.subtext}}>{filtered.length} work orders · Counts include all equipment and attachments</span></div>
-      <div className="mf-spreadsheet-scroll mf-maintenance-desktop" role="region" aria-label="Equipment maintenance status board" tabIndex={0} style={{overflowX:"auto",border:`1px solid ${T.border}`,borderRadius:7}}>
-        <table className="mf-spreadsheet mf-maintenance-board" style={{width:"100%",minWidth:1250,borderCollapse:"collapse",fontSize:12,background:T.card}}>
-          <thead><tr>{["Equipment # / Name","Fault / Work Order","Equipment Condition","Maintenance Status","Parts / Latest Note","ETA / Completion","Days Open / Down","Update"].map(title=><th key={title} scope="col" style={{padding:"9px 7px",border:`1px solid ${T.border}`,textAlign:"left",background:T.grayLt,fontSize:11}}>{title}</th>)}</tr></thead>
-          <tbody>{filtered.map(wo=>{
-            const asset=maintenance.asset(wo.equipment),condition=maintenance.orderCondition(wo),done=maintenance.closed(wo),end=done?(wo.completed||wo.completedDate):maintenance.asOf;
-            const daysOpen=maintenance.age(wo.created,end),since=done?wo.outOfServiceSince:asset?.outOfServiceSince,daysDown=done?(wo.daysOutOfService??maintenance.age(since,end)):maintenance.age(since);
-            const cell={padding:"7px 8px",border:`1px solid ${T.border}`,verticalAlign:"top"};
-            return <tr key={wo.id} data-maintenance-wo={wo.id} style={{background:T.card}}>
-              <th scope="row" style={{...cell,textAlign:"left",minWidth:160}}><button type="button" onClick={()=>openEdit(wo)} style={{border:0,background:"transparent",padding:0,textAlign:"left",cursor:"pointer",font:"inherit",color:T.text}}><b style={{color:T.accent}}>{wo.equipment}</b><div style={{marginTop:3,fontWeight:500}}>{asset?.name||wo.equipmentLabel||"Equipment"}</div>{asset?.parentId&&<small>Attachment on {asset.parentId}</small>}</button></th>
-              <td style={{...cell,minWidth:200,maxWidth:290,overflowWrap:"anywhere"}}><button type="button" onClick={()=>openEdit(wo)} style={{border:0,padding:0,background:"transparent",color:T.accent,cursor:"pointer",fontSize:11}}>{wo.id}</button><div style={{marginTop:3}}>{wo.faultDescription||wo.description||wo.title||"—"}</div><small style={{color:T.subtext}}>{wo.woType||"Repair"} · {wo.priority||"Medium"}</small></td>
-              <td style={{...cell,minWidth:180}}><select aria-label={`Equipment condition ${wo.id}`} style={{...sel,padding:"6px 4px",fontSize:11,width:"100%"}} value={condition} disabled={done} onChange={e=>quickUpdateWO(wo,{equipmentStatus:e.target.value,conditionChangeRequested:true})}>{maintenance.conditions.map(value=><option key={value} value={value} disabled={!done&&maintenance.fault(wo)&&value===maintenance.green}>{value===maintenance.red?"Out of Service":value}</option>)}</select>{!done&&wo.faultCondition&&wo.faultCondition!==condition&&<div style={{fontSize:10,color:T.subtext,marginTop:4}}>This fault: {wo.faultCondition===maintenance.red?"Out of Service":wo.faultCondition}</div>}</td>
-              <td style={{...cell,minWidth:165}}><select aria-label={`Maintenance status ${wo.id}`} style={{...sel,padding:"6px 4px",fontSize:11,width:"100%"}} value={maintenance.stage(wo)} onChange={e=>quickUpdateWO(wo,{status:e.target.value})}>{!WORK_ORDER_STATUS_OPTIONS.includes(maintenance.stage(wo))&&<option value={maintenance.stage(wo)}>{maintenance.label(wo)}</option>}{WORK_ORDER_STATUS_OPTIONS.map(value=><option key={value} value={value}>{value==="Completed"?(done?"Closed":"Close Work Order…"):value}</option>)}</select></td>
-              <td style={{...cell,minWidth:170,maxWidth:230,whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{wo.waitingParts&&<div><b>Parts:</b> {wo.waitingParts}</div>}{wo.statusNote||(!wo.waitingParts?"—":"")}{wo.statusUpdatedOn&&<div style={{fontSize:10,color:T.muted,marginTop:3}}>Updated {wo.statusUpdatedOn}</div>}{statusDrafts[wo.id]&&<div style={{fontSize:10,color:T.amber}}>Draft available</div>}</td>
-              <td style={{...cell,minWidth:125,fontSize:11}}>{wo.partsETA&&<div>Parts: {wo.partsETA}</div>}{wo.estimatedCompletion&&<div>Est. done: {wo.estimatedCompletion}</div>}{done&&<div>Closed: {end||"—"}</div>}{!wo.partsETA&&!wo.estimatedCompletion&&!done&&"—"}</td>
-              <td style={{...cell,minWidth:100,fontSize:11}}><div>Open: {daysOpen??"—"} days</div><div>Down: {daysDown??"—"}{daysDown!==null?" days":""}</div></td>
-              <td style={{...cell,minWidth:130}}><div style={{display:"flex",gap:4,flexWrap:"wrap"}}><button type="button" aria-label={`Update follow-up ${wo.id}`} onClick={()=>openFollowUp(wo)} style={{fontSize:11,padding:5}}>Note / ETA</button><button type="button" aria-label={`Edit work order ${wo.id}`} onClick={()=>openEdit(wo)}>✎</button><button type="button" aria-label={`Print work order ${wo.id}`} onClick={()=>printWO(wo)}>🖨</button><button type="button" aria-label={`Delete work order ${wo.id}`} onClick={()=>del(wo.id)} style={{color:T.red}}>×</button></div></td>
-            </tr>;
-          })}{!filtered.length&&<tr><td colSpan={8} style={{padding:28,textAlign:"center",color:T.muted}}>No work orders match these filters.</td></tr>}</tbody>
+
+      {/* Desktop work-order table */}
+      <Card className="mf-desktop-list" style={{ padding:0, overflow:"hidden" }}>
+        <table className="mf-wo-desktop-table" style={{ width:"100%", borderCollapse:"collapse", tableLayout:"fixed", fontSize:12, fontFamily:T.sans }}>
+          <colgroup>
+            <col style={{width:"7%"}}/><col style={{width:"10%"}}/><col style={{width:"15%"}}/><col style={{width:"9%"}}/><col style={{width:"7%"}}/><col style={{width:"8%"}}/><col style={{width:"7%"}}/><col style={{width:"6%"}}/>
+            {filter==="Completed" && <col style={{width:"8%"}}/>}
+            <col style={{width:"5%"}}/><col style={{width:filter==="Completed"?"18%":"26%"}}/>
+          </colgroup>
+          <thead>
+            <tr style={{ background:T.grayLt, borderBottom:`1px solid ${T.border}` }}>
+              {(filter==="Completed" ? ["Equipment #","Equipment Name","Description","Type of Work Order","Priority","Status","Created","Due","Completed Date","Cost","Actions"] : ["Equipment #","Equipment Name","Description","Type of Work Order","Priority","Status","Created","Due","Cost","Actions"]).map(h=>(
+                <th key={h} style={{ padding:"9px 7px", textAlign:"left", fontWeight:700, fontSize:10, color:T.muted, textTransform:"uppercase", letterSpacing:.25, whiteSpace:"normal", overflowWrap:"normal", wordBreak:"normal", lineHeight:1.15 }}>{h}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.map((wo,i)=>{
+              const eq = state.equipment.find(e=>e.id===wo.equipment);
+              const eqLabel = eq?.name || wo.equipmentLabel || wo.equipment || "—";
+              const partsTotal = (wo.partsUsed||[]).reduce((s,p)=>s+(+(p.qty||1))*(+(p.unitCost||0)),0);
+              const total = (+wo.laborCost||0)+partsTotal;
+              const typeInfo = WO_TYPES.find(t=>t.id===wo.woType);
+              const rowStatus = wo.status==="Completed" ? "Fully Operational" : (wo.equipmentStatus || eq?.status || "Fully Operational");
+              const isOpenInspection = wo.woType==="Inspection" && wo.status!=="Completed";
+              // Keep work order rows neutral in dark/light mode. Equipment status is shown only by the small left color tab.
+              const rowBg = isDarkMode ? (i%2===0 ? T.card : T.grayLt) : (i%2===0 ? "#fff" : T.grayLt);
+              const rowHover = isDarkMode ? T.accentLt : T.grayLt;
+              const rowBorder = isOpenInspection ? "4px solid #7dd3fc" : "4px solid transparent";
+              const completedDate = wo.completed || wo.completedDate || wo.dateCompleted || wo.closedDate || wo.closedAt || wo.completedAt || "";
+              return (
+                <tr key={wo.id} onClick={()=>openEdit(wo)} style={{ borderBottom:`1px solid ${T.border}`, borderLeft:rowBorder, background:rowBg, cursor:"pointer", transition:"background .12s" }}
+                  onMouseEnter={e=>e.currentTarget.style.background=rowHover}
+                  onMouseLeave={e=>e.currentTarget.style.background=rowBg}>
+                  <td style={{ padding:"11px 14px", whiteSpace:"nowrap" }}>
+                    <EquipmentStatusNumberCell status={rowStatus} label={rowStatus}>
+                      <span style={{ fontFamily:T.mono, fontSize:12, color:T.subtext }}>{wo.equipment || "—"}</span>
+                    </EquipmentStatusNumberCell>
+                  </td>
+                  <td style={{ padding:"11px 14px", color:T.subtext, whiteSpace:"nowrap" }}>
+                    <div style={{ fontWeight:600, color:T.text }}>{eqLabel}</div>
+                    {wo.parentName && <div style={{ fontSize:11, color:T.muted }}>on: {wo.parentName}</div>}
+                  </td>
+                  <td style={{ padding:"11px 14px", minWidth:220 }}>
+                    <div style={{ fontWeight:500, color:T.text }}>{wo.faultDescription || wo.description || wo.title || "—"}</div>
+                    {wo.serviceInterval && <div style={{ fontSize:11, color:T.accent, marginTop:1 }}>{wo.serviceInterval}</div>}
+                  </td>
+                  <td style={{ padding:"9px 7px", whiteSpace:"nowrap", overflow:"hidden" }}>
+                    {typeInfo ? <span style={{ display:"inline-flex", alignItems:"center", gap:4, padding:"2px 5px", borderRadius:4, background:typeInfo.bg, color:typeInfo.color, fontSize:10, fontWeight:600 }}>{typeInfo.icon} {typeInfo.label || typeInfo.id}</span> : <span style={{ color:T.muted }}>Repair Work Order</span>}
+                  </td>
+                  <td style={{ padding:"11px 14px" }}><Badge label={wo.priority} type="priority" /></td>
+                  <td style={{ padding:"11px 14px" }}><Badge label={wo.status} /></td>
+                  <td style={{ padding:"11px 14px", fontFamily:T.mono, fontSize:12, color:T.subtext, whiteSpace:"nowrap" }}>{wo.created||"—"}</td>
+                  <td style={{ padding:"11px 14px", fontFamily:T.mono, fontSize:12, color:wo.due&&wo.due<today()&&wo.status!=="Completed"?T.red:T.subtext, whiteSpace:"nowrap" }}>{wo.due}</td>
+                  {filter==="Completed" && (
+                    <td style={{ padding:"11px 14px", fontFamily:T.mono, fontSize:12, color:T.green, fontWeight:700, whiteSpace:"nowrap" }}>{completedDate || "—"}</td>
+                  )}
+                  <td style={{ padding:"11px 14px", fontFamily:T.mono, fontSize:12, color:T.subtext, whiteSpace:"nowrap" }}>{total>0?moneyFmt(total):"—"}</td>
+                  <td style={{ padding:"4px 6px", whiteSpace:"nowrap" }} onClick={e=>e.stopPropagation()}><div style={{ display:"flex", gap:4, alignItems:"center", width:"100%" }}>
+                    <select title="Change Work Order Status" value={wo.status||"Open"} onChange={e=>quickUpdateWO(wo,{status:e.target.value})} style={{ ...sel, flex:"0 1 112px", width:112, minWidth:0, padding:"6px 5px", fontSize:11 }}>
+                      {WO_STATUS_OPTIONS.map(s=><option key={s}>{s}</option>)}
+                    </select>
+                    <select title="Change Equipment Status" value={wo.status==="Completed"?"Fully Operational":(wo.equipmentStatus||eq?.status||"Fully Operational")} onChange={e=>quickUpdateWO(wo,{equipmentStatus:e.target.value})} disabled={wo.status==="Completed"} style={{ ...sel, flex:"1 1 150px", width:150, minWidth:0, padding:"6px 5px", fontSize:11, opacity:wo.status==="Completed" ? .65 : 1 }}>
+                      {["Fully Operational","Operational with Deficiencies","Out of Service / Deadline"].map(s=><option key={s}>{s}</option>)}
+                    </select>
+                    <button
+                      title="Edit Work Order"
+                      onClick={e=>{ e.stopPropagation(); openEdit(wo); }}
+                      style={{ background:T.surface, border:`1px solid ${T.border}`, borderRadius:6, padding:"5px 9px", cursor:"pointer", fontSize:13, color:T.subtext, display:"inline-flex", alignItems:"center", justifyContent:"center" }}>
+                      ✏️
+                    </button>
+                    <button
+                      title="Print / Share Work Order PDF"
+                      onClick={e=>{ e.stopPropagation(); printWO(wo); }}
+                      style={{ background:T.surface, border:`1px solid ${T.border}`, borderRadius:6, padding:"5px 9px", cursor:"pointer", fontSize:14, color:T.subtext, display:"inline-flex", alignItems:"center", justifyContent:"center" }}>
+                      🖨
+                    </button>
+                    <button
+                      title="Delete Work Order"
+                      onClick={e=>{ e.stopPropagation(); del(wo.id); }}
+                      style={{ background:T.redLt, border:`1px solid ${T.red}`, borderRadius:6, padding:"5px 9px", cursor:"pointer", fontSize:14, color:T.red, display:"inline-flex", alignItems:"center", justifyContent:"center" }}>
+                      🗑
+                    </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
         </table>
-      </div>
-      <div className="mf-maintenance-mobile" aria-label="Mobile equipment maintenance status board">
-        {filtered.map(wo=>{const asset=maintenance.asset(wo.equipment),condition=maintenance.orderCondition(wo),done=maintenance.closed(wo);return <div key={wo.id} data-maintenance-mobile-wo={wo.id} style={{padding:"10px 0",borderBottom:`1px solid ${T.border}`}}>
-          <div style={{display:"flex",justifyContent:"space-between",gap:8,alignItems:"start"}}><button type="button" onClick={()=>openEdit(wo)} style={{border:0,padding:0,background:"transparent",textAlign:"left",color:T.text,fontSize:13,fontWeight:700}}><span style={{color:condition===maintenance.red?T.red:condition===maintenance.amber?T.amber:T.green}}>●</span> {wo.equipment} · {asset?.name||wo.equipmentLabel||"Equipment"}</button><small style={{color:T.muted,whiteSpace:"nowrap"}}>{maintenance.age(wo.created,done?(wo.completed||wo.completedDate):maintenance.asOf)??"—"}d open</small></div>
-          <div style={{fontSize:12,margin:"5px 0",overflowWrap:"anywhere"}}>{wo.faultDescription||wo.description||wo.title||"—"}<small style={{color:T.muted}}> · {wo.id}</small></div>
-          <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:6}}>
-            <label style={{fontSize:10,color:T.subtext}}>Equipment Condition<select aria-label={`Mobile equipment condition ${wo.id}`} style={{...sel,padding:6,fontSize:11,width:"100%",minWidth:0}} value={condition} disabled={done} onChange={e=>quickUpdateWO(wo,{equipmentStatus:e.target.value,conditionChangeRequested:true})}>{maintenance.conditions.map(value=><option key={value} value={value} disabled={!done&&maintenance.fault(wo)&&value===maintenance.green}>{value===maintenance.red?"Out of Service":value}</option>)}</select></label>
-            <label style={{fontSize:10,color:T.subtext}}>Maintenance Status<select aria-label={`Mobile maintenance status ${wo.id}`} style={{...sel,padding:6,fontSize:11,width:"100%",minWidth:0}} value={maintenance.stage(wo)} onChange={e=>quickUpdateWO(wo,{status:e.target.value})}>{!WORK_ORDER_STATUS_OPTIONS.includes(maintenance.stage(wo))&&<option value={maintenance.stage(wo)}>{maintenance.label(wo)}</option>}{WORK_ORDER_STATUS_OPTIONS.map(value=><option key={value} value={value}>{value==="Completed"?(done?"Closed":"Close Work Order…"):value}</option>)}</select></label>
-          </div>
-          <details style={{fontSize:11,color:T.subtext,marginTop:6}}><summary style={{cursor:"pointer"}}>Parts / ETA / Latest note{statusDrafts[wo.id]?" · Draft":""}</summary><div style={{padding:"6px 0",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{Object.entries(maintenance.fields(wo)).map(([key,value])=><div key={key}><b>{key}:</b> {String(value)}</div>)}</div></details>
-          <div style={{display:"flex",gap:6,marginTop:7,flexWrap:"wrap"}}><button type="button" aria-label={`Mobile edit ${wo.id}`} onClick={()=>openEdit(wo)}>Edit</button><button type="button" aria-label={`Mobile print ${wo.id}`} onClick={()=>printWO(wo)}>Print / PDF</button><button type="button" aria-label={`Mobile follow-up ${wo.id}`} onClick={()=>openFollowUp(wo)}>Note / ETA</button><button type="button" aria-label={`Mobile delete ${wo.id}`} onClick={()=>del(wo.id)} style={{color:T.red}}>Delete</button></div>
-        </div>;})}
-        {!filtered.length&&<div style={{padding:24,textAlign:"center",fontSize:12,color:T.subtext}}>No work orders match these filters.</div>}
-      </div>
-      {closeoutDialog}
-      {followUp&&<Modal title={`Status Follow-up — ${followUp.id}`} onClose={()=>setFollowUp(null)}>
-        <p style={{fontSize:12,color:T.subtext}}>Drafts are kept as you type. Save to update the status board and printable work order.</p>
-        <Field label="Awaiting Parts"><input aria-label="Follow-up awaiting parts" style={inp} value={followUp.waitingParts} onChange={e=>editFollowUp("waitingParts",e.target.value)}/></Field>
-        <Field label="Parts ETA"><input aria-label="Follow-up parts ETA" style={inp} type="date" value={followUp.partsETA} onChange={e=>editFollowUp("partsETA",e.target.value)}/></Field>
-        <Field label="Estimated Completion"><input aria-label="Follow-up estimated completion" style={inp} type="date" value={followUp.estimatedCompletion} onChange={e=>editFollowUp("estimatedCompletion",e.target.value)}/></Field>
-        <Field label="Latest Status Note"><textarea aria-label="Follow-up status note" style={inp} value={followUp.statusNote} onChange={e=>editFollowUp("statusNote",e.target.value)}/></Field>
-        {followUpError&&<div role="alert" style={{color:T.red,fontSize:12}}>{followUpError}</div>}
-        <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginTop:12}}><Btn variant="secondary" onClick={()=>setFollowUp(null)}>Close / Keep Draft</Btn><Btn onClick={()=>{
-          for(const key of ["partsETA","estimatedCompletion"])if(followUp[key]&&!maintenance.validDate(followUp[key])){setFollowUpError("Enter valid dates or leave them blank.");return;}
-          const previous=state.workOrders.find(w=>String(w.id)===String(followUp.id));if(!previous){setFollowUpError("This work order no longer exists. Close this draft and refresh the list.");return;}
-          const payload=maintenance.reconcile({...previous,waitingParts:followUp.waitingParts,partsETA:followUp.partsETA,estimatedCompletion:followUp.estimatedCompletion,statusNote:followUp.statusNote},previous).wo;
-          dispatch({type:"UPDATE_WO",payload});setStatusDrafts(prev=>{const next={...prev};delete next[followUp.id];return next;});setFollowUp(null);
-        }}>Save Follow-up</Btn></div>
-      </Modal>}
+        {filtered.length===0 && <div style={{ padding:40, textAlign:"center", color:T.muted, fontFamily:T.sans, fontSize:13 }}>No work orders. Click "New Work Order" to create one.</div>}
+      </Card>
 
       {/* Detail modal — read-only by default, editable when Update clicked */}
       {modal==="detail" && detailWO && (
@@ -4625,7 +4608,7 @@ function WorkOrders({ state, dispatch, woSettings, initialWORequest, onConsumeWO
           {renderWOForm()}
           <div style={{ display:"flex", gap:8, justifyContent:"flex-end", marginTop:8 }}>
             <Btn variant="secondary" onClick={closeWOEditor}>Cancel</Btn>
-            {state.workOrders.find(w=>String(w.id)===String(form.id))?.status!=="Completed"&&<Btn variant="secondary" onClick={()=>save(true,true)} style={{color:T.green,borderColor:T.green}}>Close Work Order</Btn>}
+            {state.workOrders.find(w=>String(w.id)===String(form.id))?.status!=="Completed"&&<Btn variant="secondary" onClick={()=>save(true,true)} style={{color:T.green,borderColor:T.green}}>Complete Work Order</Btn>}
             <Btn onClick={()=>save(true)}>Save Work Order Changes</Btn>
           </div>
         </Modal>
@@ -4867,7 +4850,6 @@ function AttachmentsCard({ eq, state, dispatch }) {
 /* EQUIPMENT */
 
 function Equipment({ state, dispatch, onCreateAttachmentWO }) {
-  const [requestCloseout,closeoutDialog]=useMaintenanceCloseout(state);
   const [modal, setModal]       = useState(null);
   const [detail, setDetail]     = useState(null);
   const [attachDetail, setAttachDetail] = useState(null);
@@ -4986,7 +4968,7 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
       : String(wo.faultDescription || wo.description || wo.title || "");
     const win = window.open("", "_blank", "width=900,height=700");
     const historyEmailSubject = `Historical Work Order ${wo.id || ""} - ${wo.title || type}`;
-    const historyEmailBody = [`MaintForge Historical Work Order ${wo.id || ""}`, "", `Type: ${type}`, `Status: ${wo.status || "Completed"}`, ...Object.entries(maintenanceModel(state).fields(wo)).map(([key,value])=>`${key}: ${value}`), `Equipment: ${eq ? `${eq.name} (${eq.id})` : (wo.equipment || "")}`, `Date: ${wo.completed || wo.created || ""}`, `Mechanic: ${wo.tech || ""}`, "", "Work Order:", wo.title || wo.faultDescription || "", "", "Work Performed / Notes:", wo.workPerformed || wo.mechanicNotes || wo.description || ""].join("\n");
+    const historyEmailBody = [`MaintForge Historical Work Order ${wo.id || ""}`, "", `Type: ${type}`, `Status: ${wo.status || "Completed"}`, `Equipment: ${eq ? `${eq.name} (${eq.id})` : (wo.equipment || "")}`, `Date: ${wo.completed || wo.created || ""}`, `Mechanic: ${wo.tech || ""}`, "", "Work Order:", wo.title || wo.faultDescription || "", "", "Work Performed / Notes:", wo.workPerformed || wo.mechanicNotes || wo.description || ""].join("\n");
     const historyEmailHref = `mailto:?subject=${encodeURIComponent(historyEmailSubject)}&body=${encodeURIComponent(historyEmailBody)}`;
     if (!win) { alert("Please allow pop-ups to print work orders."); return; }
     win.document.write(`<!DOCTYPE html><html><head><title>Work Order ${h(wo.id)}</title><style>
@@ -5039,7 +5021,7 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
         <header class="top">
           <div class="logoBox">${historyCompanyLogo ? `<img src="${historyCompanyLogo}" alt="Logo">` : `<div class="logoText">LOGO</div>`}</div>
           <div class="companyBox"><div class="company" style="font-size:${workOrderBrandFontSize(gs.companyName || "MaintForge")}px">${h(gs.companyName || "MaintForge")}</div>${historyLocationName ? `<div class="facilityName" style="font-size:${workOrderLocationFontSize(historyLocationName)}px">${h(historyLocationName)}</div>` : ""}<div class="typePill">${h(type.toUpperCase())}</div></div>
-          <div class="numberBox"><div class="woNumber"><div class="label">Work Order Number</div><div class="number">${h(wo.id || "")}</div></div><div class="status">${h(maintenanceModel(state).label(wo))}</div></div>
+          <div class="numberBox"><div class="woNumber"><div class="label">Work Order Number</div><div class="number">${h(wo.id || "")}</div></div><div class="status">${h(wo.status || "Open")}</div></div>
         </header>
         <div class="dateGrid">
           <div class="cell"><div class="fieldLabel">Date Created</div><div class="fieldValue">${h(wo.created)||"&nbsp;"}</div></div>
@@ -5092,7 +5074,6 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
           </table>
           <div class="grandTotal"><div>Grand Total</div><div>${money(grandTotal)}</div></div>
         </section>
-        ${maintenanceStatusPrintHtml(state,wo)}
         <div class="signatureGrid">
           <div><div class="sigValue">&nbsp;</div><div class="sigLine"><div class="sigLabel">Signature</div></div></div>
           <div><div class="sigValue">${h(wo.tech)||"&nbsp;"}</div><div class="sigLine"><div class="sigLabel">Printed Name</div></div></div>
@@ -5175,23 +5156,21 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
   const removeHistoryPart = (idx) => setHistoryWO(w=>{ const arr=[...(w.partsUsed||[])]; arr.splice(idx,1); return {...w,partsUsed:arr}; });
   const setHistoryOutsideService = (idx, changes) => setHistoryWO(w=>{ const arr=[...(w.outsideServices||[])]; arr[idx]={...(arr[idx]||{}),...changes}; return {...w,outsideServices:arr}; });
   const removeHistoryOutsideService = (idx) => setHistoryWO(w=>{ const arr=[...(w.outsideServices||[])]; arr.splice(idx,1); return {...w,outsideServices:arr}; });
-  const saveHistoryWO = async () => {
+  const saveHistoryWO = () => {
     if(!historyWO) return;
-    for(const key of ["partsETA","estimatedCompletion"])if(historyWO[key]&&!maintenanceModel(state).validDate(historyWO[key]))return alert("Enter valid ETA/completion dates or leave them blank.");
     const previousWO = state.workOrders.find(w=>String(w.id||w.woNumber||"")===String(historyWO.id||historyWO.woNumber||""));
     const isClosingNow = (previousWO?.status || "Open") !== "Completed" && historyWO.status === "Completed";
     const partsUsed = Array.isArray(historyWO.partsUsed) ? historyWO.partsUsed : [];
     const outsideServices = Array.isArray(historyWO.outsideServices) ? historyWO.outsideServices : [];
     const partsCost = partsUsed.reduce((s,p)=>s+lineItemTotal(p),0);
     const outsideServicesCost = outsideServicesTotal(outsideServices);
-    const closeout=isClosingNow?await requestCloseout(historyWO):null;
-    if(isClosingNow&&!closeout)return;
-    const selectedCompletedDate=closeout?.completed;
+    const selectedCompletedDate = isClosingNow ? askCompletedDate(historyWO.completed || historyWO.completedDate || historyWO.dateCompleted || historyWO.closedDate || today()) : null;
+    if(isClosingNow && !selectedCompletedDate) return;
     const completedDate = selectedCompletedDate || historyWO.completed || historyWO.completedDate || historyWO.dateCompleted || historyWO.closedDate || historyWO.closedAt || historyWO.completedAt || (historyWO.status === "Completed" ? today() : "");
     const normalizedCreatedDate = String(historyWO.created || historyWO.date || today()).slice(0,10);
     const normalizedDueDate = historyWO.due ? String(historyWO.due).slice(0,10) : "";
     const payload = {
-      ...historyWO,...(closeout||{}),
+      ...historyWO,
       created: normalizedCreatedDate,
       due: normalizedDueDate,
       woType: historyWO.woType || historyWO.type || "Repair",
@@ -5203,7 +5182,7 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
       ...(historyWO.status === "Completed" ? { completed:completedDate, completedDate:completedDate } : {})
     };
     dispatch({ type:"UPDATE_WO", payload });
-    setHistoryWO(maintenanceModel(state).reconcile(payload,previousWO).wo);
+    setHistoryWO(payload);
     setHistoryEdit(false);
   };
 
@@ -5538,7 +5517,7 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
             </div>
           </Modal>
         )}
-      {historyWO && (
+        {historyWO && (
           <Modal title={`${historyEdit ? "Edit" : "View"} Work Order ${historyWO.id || ""}`} onClose={closeHistoryWO}>
             {!historyEdit ? (
               <div style={{ fontFamily:T.sans, color:T.text }}>
@@ -5573,7 +5552,6 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
                         ["Cost", moneyFmt(historyCost(historyWO))],
                         ["Equipment", eq?.name || historyWO.equipment],
                         ["Type", historyWO.woType || historyWO.type],
-                        ...Object.entries(maintenanceModel(state).fields(historyWO)),
                       ].map(([k,v])=>(
                         <div key={k} style={{ border:`1px solid ${T.border}`, borderRadius:6, padding:"8px 10px" }}>
                           <div style={{ fontSize:10, fontWeight:800, color:T.muted, textTransform:"uppercase", letterSpacing:.4 }}>{k}</div>
@@ -5617,25 +5595,21 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
                 <Field label="Status" half>
                   <select
                     style={inp}
-                    value={maintenanceModel(state).stage(historyWO)}
+                    value={historyWO.status||"Open"}
                     onChange={e=>setHistoryWO(w=>{
                       const nextStatus = e.target.value;
                       const completedDate = w.completed || w.completedDate || w.dateCompleted || w.closedDate || w.closedAt || w.completedAt || (nextStatus === "Completed" ? today() : "");
                       return {...w,status:nextStatus,...(nextStatus === "Completed" ? { completed:completedDate, completedDate:completedDate } : {})};
                     })}
                   >
-                    {!WORK_ORDER_STATUS_OPTIONS.includes(maintenanceModel(state).stage(historyWO))&&<option value={maintenanceModel(state).stage(historyWO)}>{maintenanceModel(state).label(historyWO)}</option>}{WORK_ORDER_STATUS_OPTIONS.map(s=><option key={s} value={s}>{s==="Completed"?"Closed":s}</option>)}
+                    {WORK_ORDER_STATUS_OPTIONS.map(s=><option key={s} value={s}>{s}</option>)}
                   </select>
                 </Field>
                 <Field label="Equipment Status" half>
-                  <select style={inp} value={historyWO.equipmentStatus||"Fully Operational"} onChange={e=>setHistoryWO(w=>({...w,equipmentStatus:e.target.value,conditionChangeRequested:true}))}>
+                  <select style={inp} value={historyWO.equipmentStatus||"Fully Operational"} onChange={e=>setHistoryWOField("equipmentStatus", e.target.value)}>
                     {["Fully Operational","Operational with Deficiencies","Out of Service / Deadline"].map(s=><option key={s} value={s}>{s}</option>)}
                   </select>
                 </Field>
-                <Field label="Awaiting Parts (optional)" half><input style={inp} value={historyWO.waitingParts||""} onChange={e=>setHistoryWOField("waitingParts",e.target.value)}/></Field>
-                <Field label="Parts ETA (optional)" half><input style={inp} type="date" value={historyWO.partsETA||""} onChange={e=>setHistoryWOField("partsETA",e.target.value)}/></Field>
-                <Field label="Estimated Completion (optional)" half><input style={inp} type="date" value={historyWO.estimatedCompletion||""} onChange={e=>setHistoryWOField("estimatedCompletion",e.target.value)}/></Field>
-                <Field label="Latest Status Note (optional)" half><input style={inp} value={historyWO.statusNote||""} onChange={e=>setHistoryWOField("statusNote",e.target.value)}/></Field>
                 <Field label="Priority" half>
                   <select style={inp} value={historyWO.priority||"Medium"} onChange={e=>setHistoryWOField("priority", e.target.value)}>
                     {["High","Medium","Low"].map(p=><option key={p} value={p}>{p}</option>)}
@@ -6243,7 +6217,6 @@ function Equipment({ state, dispatch, onCreateAttachmentWO }) {
           </div>
         </Modal>
       )}
-      {closeoutDialog}
     </div>
   );
 }
@@ -7528,7 +7501,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
       const alreadyOpen = state.workOrders.some(w=>
         w.equipment===sch.equipmentId &&
         w.scheduleId===sch.id &&
-        (!["Completed","Closed","Cancelled","Canceled"].includes(w.status))
+        (w.status==="Open"||w.status==="In Progress")
       );
       if(alreadyOpen) return false;
       const triggersToCheck = normalizeTaskTriggers(sch);
@@ -8897,7 +8870,7 @@ function UsageTracking({ state, dispatch, syncStatus="idle", lastSaveError=null,
         <select aria-label="Weekly usage filter" style={{...inp,width:"auto",padding:8}} value={usageFilter} onChange={e=>setUsageFilter(e.target.value)}><option value="missing">Missing Updates</option><option value="all">All Equipment</option><option value="updated">Updated</option></select>
         <select aria-label="Usage sort order" style={{...inp,width:"auto",padding:8}} value={usageSort} onChange={e=>setUsageSort(e.target.value)}><option value="asc">Equipment # ↑</option><option value="desc">Equipment # ↓</option></select>
       </div>
-      <p style={{fontSize:12,color:T.subtext,margin:"0 0 10px"}}>Drafts kept as you type. Press Enter, tap ✓, or leave a row to save. Tab moves between fields. Week: Monday–Sunday. Fuel alone does not mark usage checked.</p>
+      <p style={{fontSize:12,color:T.subtext,margin:"0 0 10px"}}>Drafts kept as you type. Press Enter, tap ✓, or leave a row to save. Tab moves between fields. Week: Monday–Sunday (Puerto Rico). Fuel alone does not mark usage checked.</p>
       <div className="mf-spreadsheet-scroll" role="region" aria-label="Weekly usage spreadsheet" tabIndex={0} style={{overflowX:"auto",border:`1px solid ${T.border}`,borderRadius:6}}>
         <table className="mf-spreadsheet" style={{width:"100%",minWidth:1190,borderCollapse:"collapse",fontFamily:T.sans,fontSize:12,background:T.card}}>
           <thead><tr>{["Equipment # / Name","Current Hours","New Hours","Current Mileage","New Mileage","Fuel Added (gal)","Reading Date","Notes","Last Checked","This Week","Actions"].map(label=><th key={label} scope="col" style={{textAlign:"left",padding:"8px 7px",border:`1px solid ${T.border}`,background:T.grayLt,whiteSpace:"nowrap",fontSize:11}}>{label}</th>)}</tr></thead>
@@ -12093,7 +12066,7 @@ export default function App() {
 
   const pages = {
     dashboard:        <Dashboard key={recoveryScope} preferenceKey={"maintforge.dashboard.v2:"+recoveryScope}        state={visibleState} dispatch={dispatch} setTab={setTab} onSettings={()=>setShowSettings(true)} />,
-    workorders:       <WorkOrders key={recoveryScope} draftScope={recoveryScope} syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={()=>setCloudSaveRetry(value=>value+1)} state={visibleState} dispatch={dispatch} woSettings={state.woSettings} initialWORequest={pendingWORequest} onConsumeWORequest={()=>setPendingWORequest(null)} />,
+    workorders:       <WorkOrders       state={visibleState} dispatch={dispatch} woSettings={state.woSettings} initialWORequest={pendingWORequest} onConsumeWORequest={()=>setPendingWORequest(null)} />,
     inspections:      <Inspections      state={visibleState} dispatch={dispatch} />,
     equipment:        <Equipment        state={visibleState} dispatch={dispatch} onCreateAttachmentWO={(request)=>{ setPendingWORequest(request); setTab("workorders"); }} />,
     parts:            <Parts            state={visibleState} dispatch={dispatch} />,
@@ -12955,12 +12928,6 @@ export default function App() {
             .mf-equipment-detail-actions { grid-template-columns:1fr !important; }
             .mf-equipment-detail-actions .mf-btn:first-child { grid-column:1 !important; }
           }
-        .mf-maintenance-mobile { display:none; }
-        @media (max-width:768px) {
-          .mf-maintenance-desktop { display:none !important; }
-          .mf-maintenance-mobile { display:block; }
-          .mf-maintenance-mobile button { min-height:32px; font-size:11px; cursor:pointer; }
-        }
         .mf-main .mf-spreadsheet-scroll { overflow-x:auto !important; max-width:100% !important; }
         .mf-main table.mf-spreadsheet { min-width:1190px !important; width:100% !important; table-layout:auto !important; }
         .mf-main .mf-spreadsheet th, .mf-main .mf-spreadsheet td { word-break:normal !important; }
@@ -13019,14 +12986,14 @@ export default function App() {
         </div>
         <LegacyDataRepairBanner state={state} dispatch={dispatch} />
         <PageErrorBoundary resetKey={tab} onReset={()=>setTab("dashboard")}>
-          <span hidden>MaintForge 2026.12.29-R2</span>
+          <span hidden>MaintForge 2026.12.29-R1</span>
           {dataLoaded&&activeSession?.user?.id&&<RecoveryNotice key={recoveryScope} scope={recoveryScope}/>}
           {localRisk&&["saving","error"].includes(syncStatus)&&<div role="alert" style={{padding:12,background:T.redLt}}>Local recovery unavailable. Keep this tab open until cloud saving succeeds.</div>}
           {NAV_REPORTS.some(r=>r.id===tab)&&<label style={{display:"block",marginBottom:16}}>Reports <select style={{...sel,maxWidth:300}} value={tab} onChange={e=>setTab(e.target.value)}>{NAV_REPORTS.map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label>}
           {pages[tab] || pages.dashboard}
         </PageErrorBoundary>
       </main>
-      <footer style={{padding:"12px 20px 85px",textAlign:"center",fontSize:11,color:T.muted}}>MaintForge 2026.12.29-R2</footer>
+      <footer style={{padding:"12px 20px 85px",textAlign:"center",fontSize:11,color:T.muted}}>MaintForge 2026.12.29-R1</footer>
 
       <nav className="mf-mobile-bottom-nav no-print" aria-label="Mobile navigation">
         {[["dashboard","⌂","Home"],["equipment","▣","Equipment"],["workorders","▤","Work Orders"],["pm","↻","PM"]].map(([key,icon,label])=><button key={key} className={tab===key?"active":""} onClick={()=>setTab(key)}><span>{icon}</span><small>{label}</small></button>)}
