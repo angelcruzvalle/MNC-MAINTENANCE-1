@@ -1,4 +1,4 @@
-// MaintForge 2026.12.17-R2 | Mobile recovery, PM and reporting
+// MaintForge 2026.12.29-R1 | Weekly usage spreadsheet and PM cell saving
 import { useState, useReducer, useEffect, useRef } from "react";
 import { supabase } from "./supabase";
 import React from "react";
@@ -1660,6 +1660,16 @@ function reducer(state, { type, payload }) {
       return { ...state, workOrders:(state.workOrders||[]).filter(w => String(w.id)!==String(payload)), inspectionSchedules };
     }
     case "ADD_EQ":        return { ...state, equipment: [payload,...state.equipment] };
+    case "SET_PM_SCHEDULE_CELL": {
+      const allowed=["lastDate","lastHours","lastMileage","nextDate","nextHours","nextMileage"];
+      if(!allowed.includes(payload.key))return state;
+      return {...state,equipment:(state.equipment||[]).map(eq=>{
+        if(String(eq.id)!==String(payload.id))return eq;
+        const overrides={...(eq.pmScheduleOverrides||{})};
+        if(payload.value===undefined)delete overrides[payload.key];else overrides[payload.key]=payload.value;
+        return {...eq,pmScheduleOverrides:overrides};
+      })};
+    }
     case "SET_PM_SCHEDULE_OVERRIDES":
       return {...state,equipment:(state.equipment||[]).map(eq=>String(eq.id)===String(payload.id)?{...eq,pmScheduleOverrides:{...payload.overrides}}:eq)};
     case "APPLY_WO_METER": {
@@ -7233,19 +7243,73 @@ function ManualPMWarning({state}) {
   return <div role="alert" style={{background:T.redLt,border:`1px solid ${T.red}`,borderRadius:8,padding:"12px 16px",marginBottom:16,color:T.red}}><b>⚠ Preventative maintenance due — manual schedule</b>{warnings.map(w=><div key={w.id} style={{fontSize:12,marginTop:5}}>{w.msg}</div>)}<div style={{fontSize:11,marginTop:7}}>Review the service and update its next-service target when completed.</div></div>;
 }
 
-function EquipmentPMSchedule({state,dispatch,readOnly=false}) {
+
+// Keep uncommitted spreadsheet edits separate from saved records, scoped to this user/workspace.
+function useSpreadsheetDrafts(storageKey) {
+  const [drafts,setDrafts]=useState(()=>{
+    try { const saved=JSON.parse(localStorage.getItem(storageKey)||"{}"); return saved&&typeof saved==="object"&&!Array.isArray(saved)?saved:{}; }
+    catch { return {}; }
+  });
+  const current=useRef(drafts);
+  const [storageError,setStorageError]=useState("");
+  const change=update=>{
+    const next=typeof update==="function"?update(current.current):update;
+    current.current=next;
+    try { if(Object.keys(next).length)localStorage.setItem(storageKey,JSON.stringify(next));else localStorage.removeItem(storageKey);setStorageError(""); }
+    catch { setStorageError("Draft recovery is unavailable in this browser. Save your entries before leaving this page."); }
+    setDrafts(next);
+  };
+  useEffect(()=>{
+    const warn=event=>{if(Object.keys(current.current).length){event.preventDefault();event.returnValue="";}};
+    window.addEventListener("beforeunload",warn);
+    return ()=>window.removeEventListener("beforeunload",warn);
+  },[]);
+  return [drafts,change,current,storageError];
+}
+function SpreadsheetSyncNotice({syncStatus,lastSaveError,onRetrySave}) {
+  if(syncStatus==="error")return <div role="alert" style={{padding:10,marginBottom:10,background:T.redLt,color:T.red,fontSize:12}}>Changes are awaiting an account save. Keep this page open. {lastSaveError?.message} {onRetrySave&&<button type="button" onClick={onRetrySave}>Retry Save</button>}</div>;
+  return <div role="status" aria-live="polite" style={{fontSize:12,marginBottom:10,color:syncStatus==="saved"?T.green:T.subtext}}>{syncStatus==="saving"?"Saving changes to your account…":syncStatus==="saved"?"✓ Saved to your account.":""}</div>;
+}
+function spreadsheetDraftScope(state) {
+  return JSON.stringify([state.currentUser?.id||"",state.ownerUserId||state.organizationOwnerId||"",state.activeLocationId||""]);
+}
+function usageLocalDate(now=new Date()) {
+  const parts=new Intl.DateTimeFormat("en-US",{timeZone:"America/Puerto_Rico",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(now);
+  const part=name=>parts.find(p=>p.type===name).value;
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+function usageWeek(date=usageLocalDate(),offset=0) {
+  const d=new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate()-((d.getUTCDay()+6)%7)+offset*7);
+  const start=d.toISOString().slice(0,10);
+  d.setUTCDate(d.getUTCDate()+6);
+  return {start,end:d.toISOString().slice(0,10)};
+}
+function weeklyUsageProgress(logs,eq,week) {
+  const fields=(eq.usageType||"hours")==="both"?["hours","mileage"]:[eq.usageType==="mileage"?"mileage":"hours"];
+  const valid=value=>value!==null&&value!==undefined&&String(value).trim()!==""&&Number.isFinite(Number(value))&&Number(value)>=0;
+  const relevant=logs.filter(l=>String(l.equipmentId)===String(eq.id)&&String(l.date||"").slice(0,10)>=week.start&&String(l.date||"").slice(0,10)<=week.end);
+  const checked=fields.filter(field=>relevant.some(l=>valid(l[field])));
+  return {complete:checked.length===fields.length,checked:checked.length,total:fields.length,lastDate:relevant.filter(l=>fields.some(field=>valid(l[field]))).map(l=>String(l.date).slice(0,10)).sort().at(-1)||""};
+}
+
+function EquipmentPMSchedule({state,dispatch,readOnly=false,draftScope=""}) {
   const [search,setSearch]=useState("");
   const [collapsed,setCollapsed]=useState(false);
-  const [editing,setEditing]=useState(null);
-  const [draft,setDraft]=useState("");
-  const [cellError,setCellError]=useState("");
+  const [drafts,setDrafts,draftsRef,storageError]=useSpreadsheetDrafts("maintforge.pm-grid.v1:"+(draftScope||spreadsheetDraftScope(state)));
+  const [errors,setErrors]=useState({});
   const [savedMessage,setSavedMessage]=useState("");
   const equipment=(state.equipment||[]).filter(e=>`${e.id} ${e.name||e.nomenclature||""}`.toLowerCase().includes(search.toLowerCase())).sort((a,b)=>String(a.id).localeCompare(String(b.id),undefined,{numeric:true}));
-  const saveCell=(eq,key)=>{
-    const result=updatePMCellOverride(state,eq,key,draft);
-    if(result.error){setCellError(result.error);return;}
-    dispatch({type:"SET_PM_SCHEDULE_OVERRIDES",payload:{id:eq.id,overrides:result.overrides}});
-    setEditing(null);setCellError("");setSavedMessage(`Saved schedule for ${eq.id}.`);
+  const cellId=(eq,key)=>JSON.stringify([eq.id,key]);
+  const saveCell=(eq,key,badInput=false)=>{
+    const id=cellId(eq,key);
+    if(!Object.hasOwn(draftsRef.current,id))return;
+    const result=badInput?{error:"Enter a valid value."}:updatePMCellOverride(state,eq,key,draftsRef.current[id]);
+    if(result.error){setErrors(prev=>({...prev,[id]:result.error}));return;}
+    // Patch only this field in the reducer so consecutive cell saves cannot overwrite each other.
+    dispatch({type:"SET_PM_SCHEDULE_CELL",payload:{id:eq.id,key,value:result.overrides[key]}});
+    setDrafts(prev=>{const next={...prev};delete next[id];return next;});
+    setErrors(prev=>({...prev,[id]:""}));setSavedMessage(`Schedule for ${eq.id} queued for account saving.`);
   };
   const cell={padding:"10px 12px",border:`1px solid ${T.border}`,verticalAlign:"middle"};
   const header={...cell,fontSize:10,fontWeight:800,textTransform:"uppercase",letterSpacing:.5,whiteSpace:"nowrap",background:T.grayLt,color:T.subtext};
@@ -7263,28 +7327,32 @@ function EquipmentPMSchedule({state,dispatch,readOnly=false}) {
     </div>
     <div id="equipment-pm-schedule-grid" hidden={collapsed}>
       <p style={{fontSize:12,color:T.subtext,lineHeight:1.5}}>System values update from service history and assigned tasks. Manual entries are marked below. Next service shows the earliest due date, hours, and mileage; any trigger can become due first.</p>
-      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap",marginBottom:12}}><input aria-label="Search maintenance schedule" style={{...inp,maxWidth:360}} placeholder="Search equipment number or name" value={search} onChange={e=>setSearch(e.target.value)}/><span style={{fontSize:11,color:T.muted}}>{equipment.length} shown · {readOnly?"Full report includes every equipment item":"Click a cell · Enter saves · Escape cancels · Blank uses system value"}</span></div>
-      <div role="region" aria-label="Equipment maintenance schedule spreadsheet" tabIndex={0} style={{overflowX:"auto",border:`1px solid ${T.border}`,borderRadius:8}}>
-        <table style={{width:"100%",minWidth:900,borderCollapse:"collapse",fontSize:12,background:T.card}}>
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap",marginBottom:12}}><input aria-label="Search maintenance schedule" style={{...inp,maxWidth:360}} placeholder="Search equipment number or name" value={search} onChange={e=>setSearch(e.target.value)}/><span style={{fontSize:11,color:T.muted}}>{equipment.length} shown · {readOnly?"Full report includes every equipment item":"Enter, ✓, or leave a cell to save · Drafts kept as you type · Blank uses system value"}</span></div>
+      <div className="mf-spreadsheet-scroll" role="region" aria-label="Equipment maintenance schedule spreadsheet" tabIndex={0} style={{overflowX:"auto",border:`1px solid ${T.border}`,borderRadius:8}}>
+        <table className="mf-spreadsheet" style={{width:"100%",minWidth:1190,borderCollapse:"collapse",fontSize:12,background:T.card}}>
           <thead><tr><th scope="col" rowSpan={2} style={{...header,textAlign:"left"}}>Equipment #</th><th scope="col" rowSpan={2} style={{...header,textAlign:"left",minWidth:180}}>Equipment Name</th><th scope="colgroup" colSpan={3} style={{...header,textAlign:"center",background:T.accentLt,color:T.accent}}>Last Service</th><th scope="colgroup" colSpan={3} style={{...header,textAlign:"center",background:T.greenLt,color:T.green}}>Next Service</th></tr>
           <tr>{["Last","Next"].flatMap(group=>["Date","Hours","Mileage"].map(label=><th key={group+label} scope="col" style={{...header,textAlign:label==="Date"?"center":"right"}}>{label}</th>))}</tr></thead>
           <tbody>{equipment.map((eq,index)=>{const row=equipmentServiceSchedule(state,eq);return <tr key={eq.id} style={{background:index%2?T.grayLt:T.card}}>
             <th scope="row" style={{...cell,textAlign:"left",fontFamily:T.mono,whiteSpace:"nowrap",color:T.accent}}>{eq.id}</th>
             <td style={{...cell,minWidth:180,maxWidth:260,overflowWrap:"anywhere",fontWeight:600}}>{eq.name||eq.nomenclature||"Equipment"}</td>
-            {["lastDate","lastHours","lastMileage","nextDate","nextHours","nextMileage"].map(key=><td key={key} style={{...cell,textAlign:key.endsWith("Date")?"center":"right",whiteSpace:"nowrap",minWidth:key.endsWith("Date")?115:85}}>{readOnly?reading(row,key):editing?.id===eq.id&&editing.key===key?<div>
-              <input autoFocus aria-label={`${eq.id} ${key}`} style={{...inp,width:key.endsWith("Date")?145:100,padding:5}} type={key.endsWith("Date")?"date":"number"} min={key.endsWith("Date")?undefined:0} step="any" value={draft} onChange={e=>{setDraft(e.target.value);setCellError("");}} onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();if(e.currentTarget.validity.badInput){setCellError("Enter a valid value.");return;}saveCell(eq,key);}else if(e.key==="Escape"){e.preventDefault();setEditing(null);setCellError("");}}} onBlur={()=>{setEditing(null);setCellError("");}}/>
-              {cellError&&<div role="alert" style={{fontSize:11,color:T.red,whiteSpace:"normal",marginTop:4}}>{cellError}</div>}
-            </div>:<button type="button" aria-label={`Edit ${eq.id} ${key}`} title="Click to edit; Enter saves" onClick={()=>{setEditing({id:eq.id,key});setDraft(String(row.values[key]??""));setCellError("");setSavedMessage("");}} style={{display:"block",width:"100%",minHeight:32,border:0,background:"transparent",color:"inherit",textAlign:"inherit",cursor:"text",font:"inherit",padding:0}}>{reading(row,key)}</button>}</td>)}
+            {["lastDate","lastHours","lastMileage","nextDate","nextHours","nextMileage"].map(key=><td key={key} style={{...cell,textAlign:key.endsWith("Date")?"center":"right",whiteSpace:"nowrap",minWidth:key.endsWith("Date")?115:85}}>{readOnly?reading(row,key):(()=>{const id=cellId(eq,key);const dirty=Object.hasOwn(drafts,id);return <div>
+              <div style={{display:"flex",alignItems:"center",gap:3}}>
+                <input aria-label={`${eq.id} ${key}`} aria-invalid={!!errors[id]} style={{...inp,width:key.endsWith("Date")?140:90,padding:"6px 5px",borderColor:errors[id]?T.red:dirty?T.amber:T.border}} type={key.endsWith("Date")?"date":"number"} min={key.endsWith("Date")?undefined:0} step="any" value={dirty?drafts[id]:String(row.values[key]??"")} onChange={e=>{const raw=e.target.value;setDrafts(prev=>({...prev,[id]:raw}));setErrors(prev=>({...prev,[id]:""}));}} onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();saveCell(eq,key,e.currentTarget.validity.badInput);}else if(e.key==="Escape"){e.preventDefault();setDrafts(prev=>{const next={...prev};delete next[id];return next;});setErrors(prev=>({...prev,[id]:""}));}}} onBlur={e=>saveCell(eq,key,e.currentTarget.validity.badInput)}/>
+                <button type="button" disabled={!dirty} aria-label={`Save ${eq.id} ${key}`} onMouseDown={e=>e.preventDefault()} onClick={()=>saveCell(eq,key)} style={{border:0,background:"transparent",color:dirty?T.accent:T.muted,cursor:dirty?"pointer":"default",padding:4}}>✓</button>
+              </div>
+              {row.manual[key]!==undefined&&<div style={{fontSize:9,color:T.accent}}>MANUAL</div>}
+              {errors[id]&&<div role="alert" style={{fontSize:11,color:T.red,whiteSpace:"normal",marginTop:4}}>{errors[id]}</div>}
+            </div>;})()}</td>)}
 
           </tr>;})}{!equipment.length&&<tr><td colSpan={8} style={{...cell,padding:24,textAlign:"center",color:T.muted}}>No matching equipment.</td></tr>}</tbody>
         </table>
       </div>
     </div>
-    <div role="status" aria-live="polite" style={{fontSize:11,color:T.green,marginTop:savedMessage?8:0}}>{savedMessage}</div>
+    <div role="status" aria-live="polite" style={{fontSize:11,color:T.subtext,marginTop:savedMessage?8:0}}>{savedMessage}</div>{storageError&&<div role="alert" style={{color:T.red,fontSize:12}}>{storageError}</div>}
   </Card>;
 }
 
-function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySave }) {
+function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySave, draftScope="" }) {
   const [section,setSection]=useState("tasks");
   const [modal, setModal]         = useState(null); /* null | "edit" | "schedule" | "manualTrigger" */
   const [form, setForm]           = useState({});
@@ -7904,7 +7972,7 @@ function PM({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySav
       <div style={{display:"flex",gap:8,marginBottom:16,flexWrap:"wrap"}}>
         {["tasks","schedule"].map(k=><Btn key={k} variant={section===k?"primary":"secondary"} onClick={()=>setSection(k)}>{k==="tasks"?`PM Tasks (${pmTasks.length})`:"PM Schedule"}</Btn>)}
       </div>
-      {section==="schedule"?<><ManualPMWarning state={state}/><EquipmentPMSchedule state={state} dispatch={dispatch}/></>:<>
+      {section==="schedule"?<><ManualPMWarning state={state}/><EquipmentPMSchedule state={state} dispatch={dispatch} draftScope={draftScope}/></>:<>
       {/* Auto-trigger banner */}
       {triggered.length>0 && (
         <div style={{ background:T.redLt, border:`1px solid ${T.red}`, borderRadius:8, padding:"12px 16px", marginBottom:16, display:"flex", gap:10, alignItems:"center" }}>
@@ -8565,65 +8633,95 @@ function Spending({ state }) {
 
 /* USAGE TRACKING */
 
-function UsageTracking({ state, dispatch }) {
+function UsageTracking({ state, dispatch, syncStatus="idle", lastSaveError=null, onRetrySave, draftScope="" }) {
   const [detailEq, setDetailEq]    = useState(null); /* equipment id for detail modal */
   const [editLog, setEditLog]      = useState(null); /* usage log being corrected */
-  const [entry, setEntry]          = useState({});   /* {[eqId]: {hours, mileage, fuel, notes, date}} */
+  const [entry,setEntry,entryRef,storageError]=useSpreadsheetDrafts("maintforge.usage-grid.v1:"+(draftScope||spreadsheetDraftScope(state)));
+  const [usageFilter,setUsageFilter]=useState("missing");
+  const [selectedWeek,setSelectedWeek]=useState("");
+  const [clock,setClock]=useState(()=>Date.now());
+  const [rowErrors,setRowErrors]=useState({});
+  const [pendingEq,setPendingEq]=useState({});
+  const sawSaving=useRef(false);
+  useEffect(()=>{
+    const tick=()=>setClock(Date.now());const timer=setInterval(tick,60000);window.addEventListener("focus",tick);
+    return ()=>{clearInterval(timer);window.removeEventListener("focus",tick);};
+  },[]);
+  useEffect(()=>{
+    if(syncStatus==="saving")sawSaving.current=true;
+    if(syncStatus==="saved"&&sawSaving.current){setPendingEq({});sawSaving.current=false;}
+  },[syncStatus]);
+  const thisWeek=usageWeek(usageLocalDate(new Date(clock)));
+  const week=selectedWeek?usageWeek(selectedWeek):thisWeek;
+  const defaultDate=week.start===thisWeek.start?usageLocalDate(new Date(clock)):week.start;
   const [usageSearch, setUsageSearch] = useState("");
   const [usageSort, setUsageSort] = useState("asc");
 
-  const trackableEq = (state.equipment||[]).filter(e=>e.trackUsage&&!usageTrackingIsOff(e));
+  const trackableEq = React.useMemo(()=>(state.equipment||[]).filter(e=>e.trackUsage&&!usageTrackingIsOff(e)),[state.equipment]);
   const allLogs     = state.usageLogs || [];
 
-  const logsFor  = (eqId) => allLogs
-    .map((l, idx)=>({...l, _idx:idx}))
-    .filter(l=>String(l.equipmentId)===String(eqId))
-    .sort((a,b)=>{
-      const dateCompare = String(b.date||"").localeCompare(String(a.date||""));
-      if(dateCompare) return dateCompare;
-      const createdCompare = String(b.createdAt||"").localeCompare(String(a.createdAt||""));
-      if(createdCompare) return createdCompare;
-      return (b._idx||0) - (a._idx||0);
-    });
+  const logsByEquipment=React.useMemo(()=>{
+    const grouped=new Map();
+    allLogs.forEach((log,index)=>{const id=String(log.equipmentId);if(!grouped.has(id))grouped.set(id,[]);grouped.get(id).push({...log,_idx:index});});
+    grouped.forEach(logs=>logs.sort((a,b)=>String(b.date||"").localeCompare(String(a.date||""))||String(b.createdAt||"").localeCompare(String(a.createdAt||""))||b._idx-a._idx));
+    return grouped;
+  },[allLogs]);
+  const logsFor=eqId=>logsByEquipment.get(String(eqId))||[];
   const latestLogFor = (eqId) => logsFor(eqId)[0] || null;
   /* Current reading = most recent log entry value (not cumulative) */
   const currentOf = (eqId, field) => {
     const logs = logsFor(eqId);
     const latest = logs.find(l=>String(l[field] ?? "").trim());
-    return latest ? +(latest[field]||0) : 0;
+    if(latest)return Number(latest[field]);
+    const eq=(state.equipment||[]).find(e=>String(e.id)===String(eqId));
+    const raw=eq?.[field==="hours"?"currentHours":"currentMileage"]??eq?.[field];
+    return raw!==null&&raw!==undefined&&String(raw).trim()!==""&&Number.isFinite(Number(raw))?Number(raw):null;
   };
   /* Fuel IS cumulative (gallons added each fill-up) */
   const totalFuelOf = (eqId) => logsFor(eqId).reduce((s,l)=>s+(+(l.fuel||0)),0);
 
-  const eqEntry  = (eqId) => entry[String(eqId)] || { date:today(), hours:"", mileage:"", fuel:"", notes:"" };
-  const setEqEntry = (eqId, k, v) => setEntry(prev=>({...prev,[String(eqId)]:{...(prev[String(eqId)] || eqEntry(eqId)),[k]:v}}));
-
-  const save = (eq) => {
-    if(!eq) return;
-    const e = eqEntry(eq.id);
-    const cleaned = {
-      ...e,
-      date: e.date || today(),
-      hours: String(e.hours ?? "").trim(),
-      mileage: String(e.mileage ?? "").trim(),
-      fuel: eq.fuelTracking===false ? "" : String(e.fuel ?? "").trim(),
-      notes: String(e.notes ?? "").trim(),
-    };
-    if(!cleaned.hours && !cleaned.mileage && !cleaned.fuel) { alert("Enter at least one value."); return; }
-    const warnings=[];
-    if(cleaned.hours!=="" && +cleaned.hours < currentOf(eq.id,"hours")) warnings.push(`Hours entered (${cleaned.hours}) are lower than the current recorded hours (${currentOf(eq.id,"hours")}).`);
-    if(cleaned.mileage!=="" && +cleaned.mileage < currentOf(eq.id,"mileage")) warnings.push(`Mileage entered (${cleaned.mileage}) is lower than the current recorded mileage (${currentOf(eq.id,"mileage")}).`);
-    if(warnings.length && !confirm(`${warnings.join("\n")}\n\nDo you want to proceed and save this lower reading?`)) return;
-    dispatch({ type:"ADD_USAGE_LOG", payload:{ ...cleaned, equipmentId:eq.id, id:genId("UL"), createdAt:new Date().toISOString() }});
-    setEntry(prev=>({...prev,[String(eq.id)]:{ date:today(), hours:"", mileage:"", fuel:"", notes:"" }}));
+  const eqEntry=(eqId)=>entryRef.current[String(eqId)]||{date:defaultDate,hours:"",mileage:"",fuel:"",notes:""};
+  const setEqEntry=(eqId,k,v)=>{
+    setEntry(prev=>({...prev,[String(eqId)]:{...eqEntry(eqId),[k]:v}}));
+    setRowErrors(prev=>({...prev,[String(eqId)]:""}));
   };
-
-  const saveOnEnter = (ev, eq) => {
-    if(ev.key === "Enter") {
-      ev.preventDefault();
-      ev.stopPropagation();
-      save(eq);
+  const weeklyProgress=React.useMemo(()=>new Map(trackableEq.map(eq=>[String(eq.id),weeklyUsageProgress(allLogs,eq,week)])),[allLogs,trackableEq,week.start,week.end]);
+  const progressFor=eq=>weeklyProgress.get(String(eq.id));
+  const awaitingSave=eq=>pendingEq[String(eq.id)]||syncStatus==="error";
+  const updated=eq=>progressFor(eq).complete&&!awaitingSave(eq);
+  const updatedCount=trackableEq.filter(updated).length;
+  const save=(eq,unchanged=false)=>{
+    if(!eq)return;
+    const e=eqEntry(eq.id), mode=eq.usageType||"hours";
+    const cleaned={date:e.date||defaultDate,hours:mode==="mileage"?"":String(e.hours??"").trim(),mileage:mode==="hours"?"":String(e.mileage??"").trim(),fuel:eq.fuelTracking===false?"":String(e.fuel??"").trim(),notes:String(e.notes??"").trim()};
+    const fail=message=>{setRowErrors(prev=>({...prev,[String(eq.id)]:message}));return false;};
+    if(unchanged){
+      for(const field of (mode==="both"?["hours","mileage"]:[mode==="mileage"?"mileage":"hours"])){
+        if(cleaned[field]!=="")return fail("Save your new readings first, then confirm unchanged if needed.");
+        const current=currentOf(eq.id,field);
+        if(current===null)return fail(`Enter an initial ${field} reading before confirming unchanged.`);
+        cleaned[field]=String(current);
+      }
+      cleaned.notes=cleaned.notes?`${cleaned.notes} · Confirmed unchanged`:"Confirmed unchanged";
     }
+    if(!cleaned.hours&&!cleaned.mileage&&!cleaned.fuel)return fail("Enter a reading, or confirm unchanged.");
+    if(!isValidISODate(cleaned.date)||cleaned.date>usageLocalDate())return fail("Enter a valid reading date that is not in the future.");
+    for(const field of ["hours","mileage","fuel"])if(cleaned[field]!==""&&(!Number.isFinite(Number(cleaned[field]))||Number(cleaned[field])<0))return fail("Readings and fuel must be nonnegative numbers.");
+    const warnings=[];
+    for(const field of ["hours","mileage"]){const current=currentOf(eq.id,field);if(cleaned[field]!==""&&current!==null&&Number(cleaned[field])<current)warnings.push(`${field=== "hours"?"Hours":"Mileage"} entered (${cleaned[field]}) are lower than the current reading (${current}).`);}
+    if(warnings.length&&!confirm(`${warnings.join("\n")}\n\nSave this lower reading?`))return fail("Lower reading not saved. Your draft is still here.");
+    dispatch({type:"ADD_USAGE_LOG",payload:{...cleaned,equipmentId:eq.id,id:genId("UL"),createdAt:new Date().toISOString(),source:unchanged?"Weekly unchanged":"Usage spreadsheet"}});
+    setPendingEq(prev=>({...prev,[String(eq.id)]:true}));
+    setEntry(prev=>{const next={...prev};delete next[String(eq.id)];return next;});
+    setRowErrors(prev=>({...prev,[String(eq.id)]:""}));
+    return true;
+  };
+  const saveOnEnter=(ev,eq)=>{if(ev.key==="Enter"){ev.preventDefault();ev.stopPropagation();save(eq);}};
+  const leaveRow=(event,eq)=>{
+    if(event.currentTarget.contains(event.relatedTarget))return;
+    if(!Object.hasOwn(entryRef.current,String(eq.id)))return;
+    const e=eqEntry(eq.id);
+    if([e.hours,e.mileage,e.fuel].some(v=>String(v??"").trim()!==""))save(eq);
   };
 
   const del = id => { if(confirm("Delete this entry?")) dispatch({type:"DELETE_USAGE_LOG", payload:id}); };
@@ -8682,11 +8780,11 @@ function UsageTracking({ state, dispatch }) {
         <div style={{ display:"flex", gap:10, marginBottom:16, flexWrap:"wrap" }}>
           {showH&&<div style={{ flex:1, background:T.accentLt, borderRadius:8, padding:"12px 16px", border:`1px solid ${T.borderHi}`, minWidth:120 }}>
             <div style={{ fontFamily:T.sans, fontSize:10, fontWeight:700, color:T.accent, textTransform:"uppercase", letterSpacing:.5 }}>Total Hours</div>
-            <div style={{ fontFamily:T.sans, fontSize:28, fontWeight:800, color:T.accent }}>{totH.toFixed(1)}</div>
+            <div style={{ fontFamily:T.sans, fontSize:28, fontWeight:800, color:T.accent }}>{totH===null?"—":totH.toFixed(1)}</div>
           </div>}
           {showM&&<div style={{ flex:1, background:"#f0fdf4", borderRadius:8, padding:"12px 16px", border:"1px solid #86efac", minWidth:120 }}>
             <div style={{ fontFamily:T.sans, fontSize:10, fontWeight:700, color:T.green, textTransform:"uppercase", letterSpacing:.5 }}>Total Mileage</div>
-            <div style={{ fontFamily:T.sans, fontSize:28, fontWeight:800, color:T.green }}>{totM.toLocaleString()}</div>
+            <div style={{ fontFamily:T.sans, fontSize:28, fontWeight:800, color:T.green }}>{totM===null?"—":totM.toLocaleString()}</div>
           </div>}
           {fuelEnabled&&<div style={{ flex:1, background:"#faf5ff", borderRadius:8, padding:"12px 16px", border:"1px solid #e9d5ff", minWidth:120 }}>
             <div style={{ fontFamily:T.sans, fontSize:10, fontWeight:700, color:"#7c3aed", textTransform:"uppercase", letterSpacing:.5 }}>Total Fuel (gal)</div>
@@ -8727,6 +8825,7 @@ function UsageTracking({ state, dispatch }) {
   };
 
   const visibleTrackableEq = [...trackableEq]
+    .filter(eq=>usageFilter==="all"||(usageFilter==="updated"?updated(eq):!updated(eq)))
     .filter(eq => {
       const q = usageSearch.trim().toLowerCase();
       if(!q) return true;
@@ -8756,75 +8855,46 @@ function UsageTracking({ state, dispatch }) {
       {detailEq && renderDetailModal(detailEq)}
       {editLog && renderEditUsageModal()}
 
-      <div style={{display:"flex",gap:10,alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",marginBottom:14}}>
-        <div style={{flex:"1 1 280px",position:"relative"}}>
-          <input
-            style={{...inp,width:"100%",paddingLeft:34}}
-            value={usageSearch}
-            onChange={e=>setUsageSearch(e.target.value)}
-            placeholder="Search equipment, equipment #, make or model..."
-          />
-          <span style={{position:"absolute",left:11,top:"50%",transform:"translateY(-50%)",color:T.muted,fontSize:14}}>⌕</span>
-        </div>
-        <select style={{...inp,width:"auto",minWidth:190}} value={usageSort} onChange={e=>setUsageSort(e.target.value)}>
-          <option value="asc">Alphabetical: A → Z</option>
-          <option value="desc">Alphabetical: Z → A</option>
-        </select>
+      <SpreadsheetSyncNotice syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={onRetrySave}/>
+      {storageError&&<div role="alert" style={{color:T.red,fontSize:12,marginBottom:10}}>{storageError}</div>}
+      <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:10}}>
+        <strong style={{fontSize:14}}>Weekly Usage Update</strong>
+        <button type="button" aria-label="Previous week" onClick={()=>setSelectedWeek(usageWeek(week.start,-1).start)}>‹</button>
+        <label style={{fontSize:12}}>Week of <input aria-label="Usage week" type="date" value={week.start} max={thisWeek.start} onChange={e=>{if(isValidISODate(e.target.value))setSelectedWeek(usageWeek(e.target.value).start);}} style={{...inp,width:150,padding:6}}/></label>
+        <button type="button" aria-label="Next week" disabled={week.start>=thisWeek.start} onClick={()=>setSelectedWeek(usageWeek(week.start,1).start)}>›</button>
+        {selectedWeek&&<button type="button" onClick={()=>setSelectedWeek("")}>This week</button>}
+        <span role="status" aria-live="polite" style={{fontSize:13,color:T.subtext}}>{updatedCount} of {trackableEq.length} updated · {trackableEq.length-updatedCount} remaining</span>
       </div>
-
-      {visibleTrackableEq.length===0 ? (
-        <Card><div style={{padding:28,textAlign:"center",fontFamily:T.sans,color:T.muted}}>No equipment matches “{usageSearch}”.</div></Card>
-      ) : (
-        <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(330px,1fr))",gap:14}}>
-          {visibleTrackableEq.map(eq=>{
-            const mode  = eq.usageType||"hours";
-            const showH = mode==="hours"||mode==="both";
-            const showM = mode==="mileage"||mode==="both";
-            const totH  = currentOf(eq.id,"hours");
-            const totM  = currentOf(eq.id,"mileage");
-            const fuelEnabled = eq.fuelTracking !== false;
-            const totF  = totalFuelOf(eq.id);
-            const e     = eqEntry(eq.id);
-            return (
-              <Card key={eq.id} style={{padding:16,border:`1px solid ${T.borderHi}`,borderRadius:14}}>
-                <div style={{display:"flex",justifyContent:"space-between",gap:12,alignItems:"flex-start",marginBottom:13}}>
-                  <button onClick={()=>setDetailEq(eq.id)} style={{background:"none",border:0,padding:0,textAlign:"left",cursor:"pointer",minWidth:0}}>
-                    <div style={{fontFamily:T.sans,fontSize:15,fontWeight:900,color:T.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{eq.name||"Equipment"}</div>
-                    <div style={{fontFamily:T.sans,fontSize:11,color:T.muted,marginTop:3}}>{eq.id}{(eq.make||eq.model)?` · ${[eq.make,eq.model].filter(Boolean).join(" ")}`:""}</div>
-                  </button>
-                  <div style={{display:"flex",gap:5}}>
-                    <button title="Edit latest usage entry" onClick={()=>{const last=latestLogFor(eq.id); if(last)setEditLog({...last}); else alert("No usage history to edit yet.");}} style={{border:`1px solid ${T.border}`,background:T.card,borderRadius:7,cursor:"pointer",padding:"5px 7px"}}>✏️</button>
-                    <button title="Usage history" onClick={()=>setDetailEq(eq.id)} style={{border:`1px solid ${T.border}`,background:T.card,borderRadius:7,cursor:"pointer",padding:"5px 7px"}}>🕘</button>
-                  </div>
-                </div>
-
-                <div style={{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:7,marginBottom:13}}>
-                  {showH && <div style={{background:T.accentLt,borderRadius:9,padding:9}}><div style={{fontSize:9,fontWeight:800,color:T.accent,textTransform:"uppercase"}}>Hours</div><div style={{fontSize:17,fontWeight:900,color:T.accent,marginTop:3}}>{totH.toFixed(1)}</div></div>}
-                  {showM && <div style={{background:T.greenLt,borderRadius:9,padding:9}}><div style={{fontSize:9,fontWeight:800,color:T.green,textTransform:"uppercase"}}> mileage</div><div style={{fontSize:17,fontWeight:900,color:T.green,marginTop:3}}>{totM.toLocaleString()}</div></div>}
-                  {fuelEnabled&&<div style={{background:T.grayLt,borderRadius:9,padding:9}}><div style={{fontSize:9,fontWeight:800,color:T.subtext,textTransform:"uppercase"}}>Fuel</div><div style={{fontSize:17,fontWeight:900,color:T.text,marginTop:3}}>{totF.toFixed(1)} <span style={{fontSize:9}}>gal</span></div></div>}
-                </div>
-
-                <div style={{fontSize:10,fontWeight:900,color:T.subtext,textTransform:"uppercase",letterSpacing:.5,marginBottom:7}}>Add Usage</div>
-                <div style={{display:"grid",gridTemplateColumns:showH&&showM?"1fr 1fr":"1fr",gap:8}}>
-                  {showH && <Field label="Hours"><input style={inp} type="number" step="0.1" min="0" placeholder="Current hours" value={e.hours} onChange={ev=>setEqEntry(eq.id,"hours",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/></Field>}
-                  {showM && <Field label="Mileage"><input style={inp} type="number" min="0" placeholder="Current mileage" value={e.mileage} onChange={ev=>setEqEntry(eq.id,"mileage",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/></Field>}
-                </div>
-                <div style={{display:"grid",gridTemplateColumns:fuelEnabled?"1fr 1fr":"1fr",gap:8}}>
-                  {fuelEnabled&&<Field label="Fuel Added (gal)"><input style={inp} type="number" step="0.1" min="0" placeholder="Optional" value={e.fuel} onChange={ev=>setEqEntry(eq.id,"fuel",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/></Field>}
-                  <Field label="Date"><input style={inp} type="date" value={e.date} onChange={ev=>setEqEntry(eq.id,"date",ev.target.value)}/></Field>
-                </div>
-                <Field label="Notes"><input style={inp} placeholder="Optional notes" value={e.notes} onChange={ev=>setEqEntry(eq.id,"notes",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/></Field>
-                <div style={{display:"flex",justifyContent:"space-between",gap:8,alignItems:"center",marginTop:4}}>
-                  <div style={{display:"flex",gap:4}}>
-                    {[["H","hours"],["Mi","mileage"],["Both","both"]].map(([lbl,v])=><button key={v} onClick={()=>dispatch({type:"UPDATE_EQ",payload:{...eq,usageType:v}})} style={{padding:"4px 7px",borderRadius:6,border:`1px solid ${mode===v?T.accent:T.border}`,background:mode===v?T.accentLt:T.card,color:mode===v?T.accent:T.muted,cursor:"pointer",fontSize:10,fontWeight:800}}>{lbl}</button>)}
-                  </div>
-                  <Btn small type="button" onClick={()=>save(eq)}>+ Log Usage</Btn>
-                </div>
-              </Card>
-            );
-          })}
-        </div>
-      )}
+      <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:10}}>
+        <input aria-label="Search usage equipment" style={{...inp,flex:"1 1 220px",padding:8}} value={usageSearch} onChange={e=>setUsageSearch(e.target.value)} placeholder="Search equipment #, name, make or model"/>
+        <select aria-label="Weekly usage filter" style={{...inp,width:"auto",padding:8}} value={usageFilter} onChange={e=>setUsageFilter(e.target.value)}><option value="missing">Missing Updates</option><option value="all">All Equipment</option><option value="updated">Updated</option></select>
+        <select aria-label="Usage sort order" style={{...inp,width:"auto",padding:8}} value={usageSort} onChange={e=>setUsageSort(e.target.value)}><option value="asc">Equipment # ↑</option><option value="desc">Equipment # ↓</option></select>
+      </div>
+      <p style={{fontSize:12,color:T.subtext,margin:"0 0 10px"}}>Drafts kept as you type. Press Enter, tap ✓, or leave a row to save. Tab moves between fields. Week: Monday–Sunday (Puerto Rico). Fuel alone does not mark usage checked.</p>
+      <div className="mf-spreadsheet-scroll" role="region" aria-label="Weekly usage spreadsheet" tabIndex={0} style={{overflowX:"auto",border:`1px solid ${T.border}`,borderRadius:6}}>
+        <table className="mf-spreadsheet" style={{width:"100%",minWidth:1190,borderCollapse:"collapse",fontFamily:T.sans,fontSize:12,background:T.card}}>
+          <thead><tr>{["Equipment # / Name","Current Hours","New Hours","Current Mileage","New Mileage","Fuel Added (gal)","Reading Date","Notes","Last Checked","This Week","Actions"].map(label=><th key={label} scope="col" style={{textAlign:"left",padding:"8px 7px",border:`1px solid ${T.border}`,background:T.grayLt,whiteSpace:"nowrap",fontSize:11}}>{label}</th>)}</tr></thead>
+          <tbody>{visibleTrackableEq.map((eq,index)=>{
+            const mode=eq.usageType||"hours",showH=mode==="hours"||mode==="both",showM=mode==="mileage"||mode==="both";
+            const e=eqEntry(eq.id),progress=progressFor(eq),isUpdated=updated(eq),dirty=Object.hasOwn(entry,String(eq.id));
+            const cell={padding:"5px 7px",border:`1px solid ${T.border}`,verticalAlign:"middle"};
+            const input={...inp,padding:"6px 5px",fontSize:12,borderRadius:3,minHeight:32};
+            const meter=(field,enabled)=>enabled?<input aria-label={`${eq.id} new ${field}`} style={{...input,width:90}} type="number" min="0" step="any" placeholder="New reading" value={e[field]} onChange={ev=>setEqEntry(eq.id,field,ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/>:<span style={{color:T.muted}}>N/A</span>;
+            const format=field=>{const reading=currentOf(eq.id,field);return reading===null?"—":reading.toLocaleString(undefined,{maximumFractionDigits:2});};
+            return <tr key={eq.id} data-equipment-id={eq.id} onBlur={event=>leaveRow(event,eq)} style={{background:index%2?T.grayLt:T.card}}>
+              <th scope="row" style={{...cell,textAlign:"left",minWidth:180,maxWidth:240}}><button type="button" onClick={()=>setDetailEq(eq.id)} style={{border:0,background:"transparent",padding:0,cursor:"pointer",textAlign:"left",color:T.text,font:"inherit"}}><b style={{color:T.accent}}>{eq.id}</b> · {eq.name||eq.nomenclature||"Equipment"}</button></th>
+              <td style={{...cell,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{showH?format("hours"):"N/A"}</td><td style={cell}>{meter("hours",showH)}</td>
+              <td style={{...cell,textAlign:"right",fontVariantNumeric:"tabular-nums"}}>{showM?format("mileage"):"N/A"}</td><td style={cell}>{meter("mileage",showM)}</td>
+              <td style={cell}>{eq.fuelTracking!==false?<input aria-label={`${eq.id} fuel added`} style={{...input,width:85}} type="number" min="0" step="any" placeholder="Optional" value={e.fuel} onChange={ev=>setEqEntry(eq.id,"fuel",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/>:"N/A"}</td>
+              <td style={cell}><input aria-label={`${eq.id} reading date`} style={{...input,width:138}} type="date" max={usageLocalDate()} value={e.date} onChange={ev=>setEqEntry(eq.id,"date",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/></td>
+              <td style={cell}><input aria-label={`${eq.id} usage notes`} style={{...input,width:150}} placeholder="Optional" value={e.notes} onChange={ev=>setEqEntry(eq.id,"notes",ev.target.value)} onKeyDown={ev=>saveOnEnter(ev,eq)}/></td>
+              <td style={{...cell,whiteSpace:"nowrap"}}>{logsFor(eq.id).find(log=>(showH&&String(log.hours??"").trim()!=="")||(showM&&String(log.mileage??"").trim()!==""))?.date||"—"}</td>
+              <td style={{...cell,minWidth:125,color:isUpdated?T.green:T.subtext}}>{isUpdated?`✓ Updated ${progress.lastDate}`:progress.complete&&awaitingSave(eq)?"Awaiting account save":progress.checked?`${progress.checked}/${progress.total} readings checked`:"Needs update"}{dirty&&<div style={{fontSize:10,color:T.amber}}>Draft</div>}{rowErrors[String(eq.id)]&&<div role="alert" style={{fontSize:11,color:T.red,maxWidth:220}}>{rowErrors[String(eq.id)]}</div>}</td>
+              <td style={{...cell,whiteSpace:"nowrap"}}><button type="button" aria-label={`Save usage ${eq.id}`} title="Save usage" onClick={()=>save(eq)} style={{color:T.accent,padding:"6px 9px",cursor:"pointer"}}>✓</button> <button type="button" aria-label={`Confirm unchanged ${eq.id}`} title="Confirm current readings unchanged" onClick={()=>save(eq,true)} style={{padding:6,cursor:"pointer",fontSize:11}}>Unchanged</button> <button type="button" aria-label={`Usage history ${eq.id}`} title="Usage history" onClick={()=>setDetailEq(eq.id)} style={{padding:6,cursor:"pointer"}}>🕘</button></td>
+            </tr>;
+          })}{!visibleTrackableEq.length&&<tr><td colSpan={11} style={{padding:24,textAlign:"center",color:T.subtext}}>{usageSearch?"No equipment matches your search.":usageFilter==="missing"?"All equipment has been updated for this week.":"No equipment in this view."}</td></tr>}</tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -12000,8 +12070,8 @@ export default function App() {
     inspections:      <Inspections      state={visibleState} dispatch={dispatch} />,
     equipment:        <Equipment        state={visibleState} dispatch={dispatch} onCreateAttachmentWO={(request)=>{ setPendingWORequest(request); setTab("workorders"); }} />,
     parts:            <Parts            state={visibleState} dispatch={dispatch} />,
-    pm:               <PM               state={visibleState} dispatch={dispatch} syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={()=>setCloudSaveRetry(value=>value+1)} />,
-    usage:            <UsageTracking    state={visibleState} dispatch={dispatch} />,
+    pm:               <PM key={recoveryScope} draftScope={recoveryScope} state={visibleState} dispatch={dispatch} syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={()=>setCloudSaveRetry(value=>value+1)} />,
+    usage:            <UsageTracking key={recoveryScope} draftScope={recoveryScope} state={visibleState} dispatch={dispatch} syncStatus={syncStatus} lastSaveError={lastSaveError} onRetrySave={()=>setCloudSaveRetry(value=>value+1)} />,
     fuel:             <FuelTracking     state={visibleState} dispatch={dispatch} />,
     spending:         <Spending         state={visibleState} />,
     performance:      <PerformanceActivity state={state} />,
@@ -12858,6 +12928,9 @@ export default function App() {
             .mf-equipment-detail-actions { grid-template-columns:1fr !important; }
             .mf-equipment-detail-actions .mf-btn:first-child { grid-column:1 !important; }
           }
+        .mf-main .mf-spreadsheet-scroll { overflow-x:auto !important; max-width:100% !important; }
+        .mf-main table.mf-spreadsheet { min-width:1190px !important; width:100% !important; table-layout:auto !important; }
+        .mf-main .mf-spreadsheet th, .mf-main .mf-spreadsheet td { word-break:normal !important; }
       `}</style>
 
       <SlideMenu tab={tab} setTab={setTab} open={menuOpen} onClose={()=>setMenuOpen(false)} onSettings={()=>setShowSettings(true)} companyName={companyName} profile={profile} />
@@ -12913,13 +12986,14 @@ export default function App() {
         </div>
         <LegacyDataRepairBanner state={state} dispatch={dispatch} />
         <PageErrorBoundary resetKey={tab} onReset={()=>setTab("dashboard")}>
-          <span hidden>MaintForge 2026.12.17-R2</span>
+          <span hidden>MaintForge 2026.12.29-R1</span>
           {dataLoaded&&activeSession?.user?.id&&<RecoveryNotice key={recoveryScope} scope={recoveryScope}/>}
           {localRisk&&["saving","error"].includes(syncStatus)&&<div role="alert" style={{padding:12,background:T.redLt}}>Local recovery unavailable. Keep this tab open until cloud saving succeeds.</div>}
           {NAV_REPORTS.some(r=>r.id===tab)&&<label style={{display:"block",marginBottom:16}}>Reports <select style={{...sel,maxWidth:300}} value={tab} onChange={e=>setTab(e.target.value)}>{NAV_REPORTS.map(r=><option key={r.id} value={r.id}>{r.label}</option>)}</select></label>}
           {pages[tab] || pages.dashboard}
         </PageErrorBoundary>
       </main>
+      <footer style={{padding:"12px 20px 85px",textAlign:"center",fontSize:11,color:T.muted}}>MaintForge 2026.12.29-R1</footer>
 
       <nav className="mf-mobile-bottom-nav no-print" aria-label="Mobile navigation">
         {[["dashboard","⌂","Home"],["equipment","▣","Equipment"],["workorders","▤","Work Orders"],["pm","↻","PM"]].map(([key,icon,label])=><button key={key} className={tab===key?"active":""} onClick={()=>setTab(key)}><span>{icon}</span><small>{label}</small></button>)}
